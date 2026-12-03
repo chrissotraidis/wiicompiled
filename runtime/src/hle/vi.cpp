@@ -105,6 +105,7 @@ void ReportGameThreadFrameWork(uint64_t intervalNanos) {
         // The frame's critical path also runs on Aurora's helper threads (the beta engine's GX FIFO
         // processor and render worker), so they join the session and get the same clock boost.
         std::vector<int32_t> threads{static_cast<int32_t>(gettid())};
+        std::string helperNames;
         if (DIR* tasks = opendir("/proc/self/task")) {
             while (const dirent* entry = readdir(tasks)) {
                 const int32_t tid = static_cast<int32_t>(std::atoi(entry->d_name));
@@ -114,6 +115,9 @@ void ReportGameThreadFrameWork(uint64_t intervalNanos) {
                 if (FILE* comm = std::fopen(path.c_str(), "r")) {
                     if (std::fgets(name, sizeof(name), comm) && std::strncmp(name, "Aurora ", 7) == 0) {
                         threads.push_back(tid);
+                        name[std::strcspn(name, "\n")] = '\0';
+                        if (!helperNames.empty()) helperNames += ", ";
+                        helperNames += name;
                     }
                     std::fclose(comm);
                 }
@@ -125,10 +129,17 @@ void ReportGameThreadFrameWork(uint64_t intervalNanos) {
         if (!api.session && manager && threads.size() > 1) {
             api.session = api.createSession(manager, threads.data(), 1, target);
             threads.resize(1);
+            helperNames.clear();
         }
         __android_log_print(ANDROID_LOG_INFO, "KartPadPerfHint",
                             "game thread hint session %s (target_ns=%lld, threads=%zu, reports frame wall time)",
                             api.session ? "active" : "unavailable", static_cast<long long>(target), threads.size());
+        // The same line in console.log, which players attach: whether Android accepted the hint
+        // session decides whether the clocks can stay up between touches (kartpad#554).
+        RT_LOGF("perf", "Performance hint session %s: target %lld ns, game thread plus %zu helper thread(s)%s%s%s\n",
+                api.session ? "active" : (manager ? "refused by Android" : "unavailable (needs Android 13)"),
+                static_cast<long long>(target), threads.size() - 1,
+                helperNames.empty() ? "" : " (", helperNames.c_str(), helperNames.empty() ? "" : ")");
     }
     if (!api.session) return;
     // Report the frame's wall-clock work: time since the previous frame minus the pacing sleep.
