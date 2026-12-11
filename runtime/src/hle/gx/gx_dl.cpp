@@ -504,15 +504,31 @@ struct DlScanCacheRecord {
     std::vector<uint8_t> flattened{};
 };
 
-struct DlScanCacheFrontEntry {
+// Cache-line-aligned direct-mapped front entry with inline probe fields and successor prefetch
+// hint (adapted from DriftDroid 1d10913 / ef99dbe). Expanding from 256 to 4096 slots avoids
+// aliasing across ~1300 display lists/frame and keeps register-only hits off cold records.
+struct alignas(64) DlScanCacheFrontEntry {
     uint64_t key = 0;
     DlScanCacheRecord* record = nullptr;
+    uint64_t writeGeneration = 0;
+    uint64_t contentDigest = 0;
+    uint64_t layoutHash = 0;
+    const DlScanCacheRecord* nextRecord = nullptr;
+    uint32_t listAddr = 0;
+    uint32_t nbytes = 0;
+    uint32_t nextListAddr = 0;
+    uint16_t nextSlot = 0;
+    bool mayContainDraw = false;
+    uint8_t nextListLines = 0;
 };
+static_assert(sizeof(DlScanCacheFrontEntry) == 64);
 
 struct DlScanCacheState {
+    static constexpr size_t kFrontSlots = 4096;
     // unordered_map rehash preserves element addresses. Clear is the only
     // removal path and must invalidate this front cache before freeing records.
-    std::array<DlScanCacheFrontEntry, 256> front{};
+    std::array<DlScanCacheFrontEntry, kFrontSlots> front{};
+    DlScanCacheFrontEntry* previousHitSlot = nullptr;
     std::unordered_map<uint64_t, DlScanCacheRecord> entries{};
     size_t storedCommandBytes = 0;
     uint64_t probes = 0, frontHits = 0, validatedHits = 0, evictions = 0;
@@ -557,8 +573,32 @@ static uint64_t DlContentDigest(const uint8_t* list, uint32_t nbytes) {
 }
 
 
+static DlScanCacheFrontEntry& DlScanCacheFrontSlot(DlScanCacheState& cache, uint64_t key) {
+    return cache.front[(key ^ (key >> 32)) & (DlScanCacheState::kFrontSlots - 1)];
+}
+
+static void FillDlScanCacheFrontSlot(DlScanCacheFrontEntry& slot, uint64_t key,
+                                     DlScanCacheRecord& record) {
+    if (slot.key != key) {
+        slot.nextRecord = nullptr;
+        slot.nextListAddr = 0;
+        slot.nextSlot = 0;
+        slot.nextListLines = 0;
+    }
+    slot.key = key;
+    slot.record = &record;
+    slot.writeGeneration = record.writeGeneration;
+    slot.contentDigest = record.contentDigest;
+    slot.layoutHash = record.result.layoutHash;
+    slot.listAddr = record.result.listAddr;
+    slot.nbytes = record.result.nbytes;
+    slot.mayContainDraw = record.mayContainDraw;
+}
+
 struct DlScanCacheProbe {
+    DlScanCacheFrontEntry* slot = nullptr;
     const DlScanCacheRecord* record = nullptr;
+    bool mayContainDraw = false;
     uint64_t contentDigest = 0;
     bool digestValid = false;
     uint64_t writeGeneration = kDlWriteGenerationUntracked;
@@ -572,29 +612,33 @@ static DlScanCacheProbe ProbeDlScanCache(const uint8_t* list, uint32_t listAddr,
     auto& s_cache = DlScanCache();
     const uint64_t key = DlScanCacheKey(listAddr, nbytes, layoutHash);
     ++s_cache.probes;
-    auto& front = s_cache.front[(key ^ (key >> 32)) & 255u];
-    DlScanCacheRecord* found = front.key == key ? front.record : nullptr;
-    if (found != nullptr) ++s_cache.frontHits;
-    if (found == nullptr) {
+    auto& front = DlScanCacheFrontSlot(s_cache, key);
+    DlScanCacheFrontEntry* slot = nullptr;
+    if (front.record != nullptr && front.key == key) {
+        ++s_cache.frontHits;
+        slot = &front;
+    } else {
         const auto it = s_cache.entries.find(key);
         if (it != s_cache.entries.end()) {
-            found = &it->second;
-            front = {key, found};
+            FillDlScanCacheFrontSlot(front, key, it->second);
+            slot = &front;
         }
     }
-    if (found != nullptr) {
-        auto& record = *found;
-        const auto& entry = record.result;
-        const bool identityMatches = entry.listAddr == CanonicalizeGxMainRamAddress(listAddr) &&
-                                     entry.nbytes == nbytes && entry.layoutHash == layoutHash;
+    if (slot != nullptr) {
+        probe.slot = slot;
+        const bool identityMatches = slot->listAddr == CanonicalizeGxMainRamAddress(listAddr) &&
+                                     slot->nbytes == nbytes && slot->layoutHash == layoutHash;
         if (identityMatches && probe.writeGeneration != kDlWriteGenerationUntracked &&
-            record.writeGeneration == probe.writeGeneration) {
+            slot->writeGeneration == probe.writeGeneration) {
             // Nothing has flushed a write over these bytes since the digest was
-            // taken, so the stored digest still describes them. Skip XXH3.
-            probe.record = &record;
-            probe.contentDigest = record.contentDigest;
+            // taken, so the stored digest still describes them. Skip XXH3 and cold record load.
+            probe.record = slot->record;
+            probe.mayContainDraw = slot->mayContainDraw;
+            probe.contentDigest = slot->contentDigest;
             probe.digestValid = true;
         } else {
+            auto& record = *slot->record;
+            const auto& entry = record.result;
             probe.contentDigest = DlContentDigest(list, nbytes);
             probe.digestValid = true;
             if (identityMatches &&
@@ -603,12 +647,46 @@ static DlScanCacheProbe ProbeDlScanCache(const uint8_t* list, uint32_t listAddr,
                                                  probe.contentDigest)) {
                 // False alarm: the bump did not actually change this list
                 record.writeGeneration = probe.writeGeneration;
+                slot->writeGeneration = probe.writeGeneration;
                 probe.record = &record;
+                probe.mayContainDraw = record.mayContainDraw;
             }
         }
     }
     if (probe.record != nullptr) ++s_cache.validatedHits;
     return probe;
+}
+
+static inline void LinkAndPrefetchDlSuccessor(const DlScanCacheProbe& probe, uint32_t listAddr,
+                                              uint32_t nbytes) {
+    auto& cache = DlScanCache();
+    DlScanCacheFrontEntry* slot = probe.record != nullptr ? probe.slot : nullptr;
+    DlScanCacheFrontEntry* previous = cache.previousHitSlot;
+    cache.previousHitSlot = slot;
+    if (slot == nullptr) {
+        return;
+    }
+    if (previous != nullptr && previous != slot) {
+        previous->nextRecord = slot->mayContainDraw ? slot->record : nullptr;
+        previous->nextListAddr = listAddr;
+        previous->nextSlot = static_cast<uint16_t>(slot - cache.front.data());
+        previous->nextListLines = static_cast<uint8_t>(std::min<uint32_t>(8u, (nbytes + 63u) / 64u));
+    }
+    if (slot->nextListLines == 0) {
+        return;
+    }
+    __builtin_prefetch(&cache.front[slot->nextSlot]);
+    if (const char* record = reinterpret_cast<const char*>(slot->nextRecord)) {
+        for (size_t offset = 0; offset < sizeof(DlScanCacheRecord); offset += 64) {
+            __builtin_prefetch(record + offset);
+        }
+    }
+    if (const uint8_t* nextList = static_cast<const uint8_t*>(
+            GuestToHostPtr(slot->nextListAddr, static_cast<uint32_t>(slot->nextListLines) * 64u))) {
+        for (uint32_t line = 0; line < slot->nextListLines; ++line) {
+            __builtin_prefetch(nextList + line * 64u);
+        }
+    }
 }
 
 static size_t DlScanCacheRecordBytes(const DlScanCacheRecord& record) {
@@ -631,6 +709,7 @@ static void StoreDlScanCache(uint32_t listAddr, uint32_t nbytes, uint64_t layout
         s_cache.storedCommandBytes - replacedBytes + incomingBytes > kDlScanCacheMaxStoredBytes) {
         ++s_cache.evictions;
         s_cache.front.fill({});
+        s_cache.previousHitSlot = nullptr;
         s_cache.entries.clear();
         s_cache.storedCommandBytes = 0;
         replacing = false;
@@ -653,6 +732,7 @@ static void StoreDlScanCache(uint32_t listAddr, uint32_t nbytes, uint64_t layout
     }
     auto [it, inserted] = s_cache.entries.insert_or_assign(key, std::move(record));
     (void)inserted;
+    FillDlScanCacheFrontSlot(DlScanCacheFrontSlot(s_cache, key), key, it->second);
     s_cache.storedCommandBytes += DlScanCacheRecordBytes(it->second);
     if (replacing) {
         s_cache.storedCommandBytes -= replacedBytes;
@@ -1366,12 +1446,19 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             allowScanCache ? ProbeDlScanCache(list, listAddr, nbytes, scanLayoutHash)
                            : DlScanCacheProbe{};
         const DlScanCacheRecord* cached = probe.record;
+        if (allowScanCache) {
+            LinkAndPrefetchDlSuccessor(probe, listAddr, nbytes);
+            if (cached != nullptr && probe.mayContainDraw) {
+                __builtin_prefetch(cached->cpWrites.data());
+                __builtin_prefetch(cached->flattened.data());
+            }
+        }
 
         // The scan a cached record came from already walked the list for this,
         // so only a miss pays for DisplayListMayContainDraw.
         bool noDrawHasNestedDl = false;
         const bool mayContainDraw =
-            (cached != nullptr) ? cached->mayContainDraw
+            (cached != nullptr) ? probe.mayContainDraw
                                 : DisplayListMayContainDraw(list, nbytes, noDrawHasNestedDl);
         if (!mayContainDraw) {
             // Register-only lists skip the index scan. Cache that negative
