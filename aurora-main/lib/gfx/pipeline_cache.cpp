@@ -22,6 +22,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <pthread.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -1231,6 +1232,28 @@ static std::atomic_bool g_prewarmActive{false};
 static std::chrono::steady_clock::time_point g_prewarmStart{};
 static uint32_t g_prewarmCount = 0;
 
+static void name_pipeline_worker_thread() noexcept {
+#if defined(__APPLE__)
+  pthread_setname_np("ShaderWorker");
+#endif
+}
+
+// Keep background shader replay on Efficiency cores (Utility QoS) so gameplay stays smooth and
+// cooler; first-use priority compiles run at User-Initiated QoS.
+static void set_pipeline_worker_priority(bool background) noexcept {
+  thread_local int lastMode = -1;
+  const int mode = background ? 1 : 0;
+  if (lastMode == mode) {
+    return;
+  }
+  lastMode = mode;
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(background ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
+#else
+  (void)background;
+#endif
+}
+
 // Launch prewarm progress for the on-screen notice: recipes still queued of those
 // queued at launch. First-use builds during prewarm share the counter, so clamp.
 bool pipeline_prewarm_progress(uint32_t& remaining, uint32_t& total) noexcept {
@@ -1289,6 +1312,7 @@ static void pipeline_worker() {
 #ifdef TRACY_ENABLE
   tracy::SetThreadName("Pipeline compilation thread");
 #endif
+  name_pipeline_worker_thread();
 
   while (true) {
     PendingPipeline pending;
@@ -1312,6 +1336,7 @@ static void pipeline_worker() {
         ++g_activeBackgroundPipelineWorkers;
       }
     }
+    set_pipeline_worker_priority(background);
     compile_pending_pipeline(std::move(pending));
     if (background) {
       {

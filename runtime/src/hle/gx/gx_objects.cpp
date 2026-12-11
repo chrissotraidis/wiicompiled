@@ -221,19 +221,6 @@ bool TryBuildTexObjIntervalEntry(TexObjSlot& slot, TexObjIntervalEntry& outEntry
 
 // --- Slot lookup -------------------------------------------------------------
 
-TexObjSlot* FindTexObjSlot(uint32_t addr) {
-    if (g_texObjSlotMemo != nullptr && g_texObjSlotMemoAddr == addr) {
-        return g_texObjSlotMemo;
-    }
-    const auto it = g_TexObjMeta.find(addr);
-    if (it == g_TexObjMeta.end()) {
-        return nullptr;
-    }
-    g_texObjSlotMemoAddr = addr;
-    g_texObjSlotMemo = &it->second;
-    return g_texObjSlotMemo;
-}
-
 TexObjSlot& FindOrCreateTexObjSlot(uint32_t addr) {
     if (TexObjSlot* existing = FindTexObjSlot(addr)) {
         return *existing;
@@ -445,6 +432,32 @@ TexObjMeta MergeGuestTexObjMeta(const TexObjMeta& cached, const TexObjMeta& gues
     return merged;
 }
 
+bool ShadowEquals(const uint64_t (&a)[4], const uint64_t (&b)[4]) noexcept {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+// Captures the current guest bytes as the slot's shadow so the cache is marked in sync. HLE
+// GXInitTexObj* callers fetch the meta reference before rewriting guest memory, so their capture
+// is intentionally stale; the next lookup just re-decodes once, which is the safe direction.
+void MarkTexObjSyncedLocked(TexObjSlot& slot) noexcept {
+    slot.hasGuestShadow = ReadTexObjShadow(slot.objAddr, slot.guestShadow);
+}
+
+} // namespace
+
+TexObjSlot* FindTexObjSlot(uint32_t addr) {
+    if (g_texObjSlotMemo != nullptr && g_texObjSlotMemoAddr == addr) {
+        return g_texObjSlotMemo;
+    }
+    const auto it = g_TexObjMeta.find(addr);
+    if (it == g_TexObjMeta.end()) {
+        return nullptr;
+    }
+    g_texObjSlotMemoAddr = addr;
+    g_texObjSlotMemo = &it->second;
+    return g_texObjSlotMemo;
+}
+
 // Reads the raw 32 guest bytes of a GXTexObj struct. Returns false (and the
 // caller must treat the shadow as absent) when the address is unreadable.
 bool ReadTexObjShadow(uint32_t addr, uint64_t (&out)[4]) noexcept {
@@ -458,19 +471,6 @@ bool ReadTexObjShadow(uint32_t addr, uint64_t (&out)[4]) noexcept {
     }
     return true;
 }
-
-bool ShadowEquals(const uint64_t (&a)[4], const uint64_t (&b)[4]) noexcept {
-    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
-}
-
-// Captures the current guest bytes as the slot's shadow so the cache is marked in sync. HLE
-// GXInitTexObj* callers fetch the meta reference before rewriting guest memory, so their capture
-// is intentionally stale; the next lookup just re-decodes once, which is the safe direction.
-void MarkTexObjSyncedLocked(TexObjSlot& slot) noexcept {
-    slot.hasGuestShadow = ReadTexObjShadow(slot.objAddr, slot.guestShadow);
-}
-
-} // namespace
 
 bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta) {
     TexObjSlot* slot = FindTexObjSlot(addr);
@@ -505,6 +505,7 @@ bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta) {
         const bool extractedUsable = IsUsableTexObjMeta(extracted);
         if (extractedUsable) {
             QueueTexObjIntervalUpdate(*slot);
+            slot->loadValidated = false;
             static_cast<TexObjMeta&>(*slot) = extracted;
             MarkTexObjSyncedLocked(*slot);
             outMeta = extracted;
@@ -527,6 +528,7 @@ bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta) {
 // queues the interval-index patch and re-captures the guest shadow before that happens.
 TexObjMeta& GetTexObjMeta(uint32_t addr) {
     TexObjSlot& slot = FindOrCreateTexObjSlot(addr);
+    slot.loadValidated = false;
     QueueTexObjIntervalUpdate(slot);
     MarkTexObjSyncedLocked(slot);
     return slot;
@@ -556,6 +558,7 @@ GXTexObj* GetHostTexObj(uint32_t addr) {
 
 GXTexObj* CreateHostTexObj(uint32_t addr) {
     TexObjSlot& slot = FindOrCreateTexObjSlot(addr);
+    slot.loadValidated = false;
     // GXInitTexObj/GXInitTexObjCI land here and rewrite the entire guest struct,
     // resetting the LOD/filter words the HLE does not mirror into this cache.
     // The shadow captured before that rewrite mismatches afterwards, so the
