@@ -28,7 +28,10 @@ struct CachedShaderModule {
 std::mutex sShaderModuleCacheMutex;
 absl::flat_hash_map<ShaderConfig, std::shared_ptr<CachedShaderModule>, ShaderConfigHash> sShaderModuleCache;
 
-wgpu::ShaderModule cached_shader_module(const ShaderConfig& config) {
+// Dawn keeps a shader module's WGSL/Tint AST alive as long as the application holds a reference.
+// Join concurrent callers building the same shader, then drop the map entry once the last caller
+// finishes building its pipeline (adapted from dorPXP/driftdroid 63d48fa, GPL-3.0; #339, #614).
+std::shared_ptr<CachedShaderModule> acquire_shader_module(const ShaderConfig& config) {
   std::shared_ptr<CachedShaderModule> entry;
   {
     std::unique_lock lock{sShaderModuleCacheMutex};
@@ -39,25 +42,39 @@ wgpu::ShaderModule cached_shader_module(const ShaderConfig& config) {
     } else {
       entry = it->second;
       entry->ready.wait(lock, [&] { return !entry->compiling; });
-      return entry->module;
+      return entry;
     }
   }
 
   auto module = build_shader(config);
   {
     std::lock_guard lock{sShaderModuleCacheMutex};
-    entry->module = module;
+    entry->module = std::move(module);
     entry->compiling = false;
   }
   entry->ready.notify_all();
-  return module;
+  return entry;
+}
+
+void release_shader_module(const ShaderConfig& config, std::shared_ptr<CachedShaderModule>& entry) {
+  std::lock_guard lock{sShaderModuleCacheMutex};
+  // The map holds one reference and this caller one; anyone else still building holds more.
+  if (entry.use_count() == 2) {
+    const auto it = sShaderModuleCache.find(config);
+    if (it != sShaderModuleCache.end() && it->second == entry) {
+      sShaderModuleCache.erase(it);
+    }
+  }
+  entry.reset();
 }
 } // namespace
 
 wgpu::RenderPipeline create_pipeline(const PipelineConfig& config) {
   ZoneScoped;
-  const auto shader = cached_shader_module(config.shaderConfig);
-  return build_pipeline(config, {}, shader, "GX Pipeline");
+  auto shader = acquire_shader_module(config.shaderConfig);
+  auto pipeline = build_pipeline(config, {}, shader->module, "GX Pipeline");
+  release_shader_module(config.shaderConfig, shader);
+  return pipeline;
 }
 
 void clear_shader_module_cache() {
