@@ -24,11 +24,14 @@
 #include <thread>
 #include <vector>
 #if defined(__ANDROID__)
+#include <pthread.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <pthread.h>
 #endif
 
 #include <SDL3/SDL_iostream.h>
@@ -1170,6 +1173,33 @@ static void pipeline_cache_writer() {
 static std::atomic_bool g_prewarmActive{false};
 static std::chrono::steady_clock::time_point g_prewarmStart{};
 static uint32_t g_prewarmCount = 0;
+static std::atomic_uint32_t g_prewarmSinceSave{0};
+
+static void name_pipeline_worker_thread() noexcept {
+#if defined(__ANDROID__)
+  pthread_setname_np(pthread_self(), "ShaderWorker");
+#elif defined(__APPLE__)
+  pthread_setname_np("ShaderWorker");
+#endif
+}
+
+// Keep background shader replay off the game thread's scheduling tier so races stay smooth and
+// cooler; first-use priority compiles run at normal/user-initiated priority.
+static void set_pipeline_worker_priority(bool background) noexcept {
+  thread_local int lastMode = -1;
+  const int mode = background ? 1 : 0;
+  if (lastMode == mode) {
+    return;
+  }
+  lastMode = mode;
+#if defined(__ANDROID__)
+  setpriority(PRIO_PROCESS, 0, background ? 10 : 0);
+#elif defined(__APPLE__)
+  pthread_set_qos_class_self_np(background ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
+#else
+  (void)background;
+#endif
+}
 
 // Launch prewarm progress for the on-screen notice: recipes still queued of those
 // queued at launch. First-use builds during prewarm share the counter, so clamp.
@@ -1186,6 +1216,7 @@ static void note_pipeline_queue_drained() {
   if (!g_prewarmActive.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
+  g_prewarmSinceSave.store(0, std::memory_order_relaxed);
   // Persist the monolithic Vulkan pipeline cache once after boot prewarm only; doing it on
   // every drained burst stalls the device lock mid-race. Later first-use compiles are
   // covered by the shutdown serialize.
@@ -1216,6 +1247,15 @@ static void compile_pending_pipeline(PendingPipeline pending) {
   --queuedPipelines;
   if (queuedPipelines.load() == 0) {
     note_pipeline_queue_drained();
+  } else if (g_prewarmActive.load(std::memory_order_relaxed)) {
+#if defined(__ANDROID__)
+    // Save Vulkan prewarm progress periodically so an interrupted session resumes instead of
+    // recompiling from zero on the next launch.
+    if (g_prewarmSinceSave.fetch_add(1, std::memory_order_relaxed) + 1 >= 1000) {
+      g_prewarmSinceSave.store(0, std::memory_order_relaxed);
+      webgpu::serialize_pipeline_caches();
+    }
+#endif
   }
 }
 
@@ -1223,6 +1263,7 @@ static void pipeline_worker() {
 #ifdef TRACY_ENABLE
   tracy::SetThreadName("Pipeline compilation thread");
 #endif
+  name_pipeline_worker_thread();
 
   while (true) {
     PendingPipeline pending;
@@ -1246,6 +1287,7 @@ static void pipeline_worker() {
         ++g_activeBackgroundPipelineWorkers;
       }
     }
+    set_pipeline_worker_priority(background);
     compile_pending_pipeline(std::move(pending));
     if (background) {
       {
@@ -1379,6 +1421,7 @@ static void load_pipeline_cache() {
   if (queued > 0) {
     g_prewarmCount = queued;
     g_prewarmStart = std::chrono::steady_clock::now();
+    g_prewarmSinceSave.store(0, std::memory_order_relaxed);
     g_prewarmActive.store(true, std::memory_order_release);
   }
 }
@@ -1432,6 +1475,7 @@ void initialize_pipeline_cache() {
     g_hasPipelineThread = false;
   } else {
     g_hasPipelineThread = true;
+    webgpu::mark_device_shared();
     const size_t workerCount = pipeline_worker_count();
     g_pipelineThreads.reserve(workerCount);
     for (size_t i = 0; i < workerCount; ++i) {

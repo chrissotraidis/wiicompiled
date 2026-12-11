@@ -94,6 +94,9 @@ void shutdown();
 // Device-loss callbacks may run on a Dawn-managed thread and only publish loss state; frame
 // threads call this at ordered boundaries to turn it into the one user-visible fatal error.
 void fail_if_device_lost() noexcept;
+// Called before worker threads start sharing g_device/g_queue so boot-time SURFACE_LOST recovery
+// never swaps handles underneath another thread (adapted from dorPXP/driftdroid 63d48fa, GPL-3.0).
+void mark_device_shared() noexcept;
 void release_surface() noexcept;
 bool refresh_surface(bool recreate = true);
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t native_width, uint32_t native_height,
