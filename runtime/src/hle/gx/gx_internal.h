@@ -152,6 +152,12 @@ struct TexObjSlot : TexObjMeta {
     uint64_t guestShadow[4] = {0, 0, 0, 0};
     bool hasGuestShadow = false;
 
+    // Set by GX__LoadTexObj when a full load finished with the metadata now in this slot
+    // (validated, host object built, pixels uploaded); cleared by every writer of the slot.
+    // While it holds, the guest struct still matches guestShadow, and no upload is pending,
+    // the next GX__LoadTexObj only has to bind (adapted from DriftDroid ef99dbe).
+    bool loadValidated = false;
+
     // DCStoreRange interval-index bookkeeping: what this slot currently
     // contributes to g_texObjIntervals, so a pending update that turns out to
     // be a no-op costs a compare instead of an erase + insert.
@@ -339,6 +345,8 @@ bool IsPaletteTexFormat(uint32_t fmt);
 bool IsKnownTlutFormat(uint32_t fmt);
 bool ValidateTlutData(uint32_t objAddr, const TlutObjMeta& meta);
 
+TexObjSlot* FindTexObjSlot(uint32_t addr);
+bool ReadTexObjShadow(uint32_t addr, uint64_t (&out)[4]) noexcept;
 TexObjMeta& GetTexObjMeta(uint32_t addr);
 TexObjMeta ExtractTexObjMetaFromGuest(uint32_t addr);
 bool TryGetOrExtractTexObjMeta(uint32_t addr, TexObjMeta& outMeta);
