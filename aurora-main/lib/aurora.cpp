@@ -397,6 +397,7 @@ void ensure_frame_worker_started() noexcept {
   g_frameWorker.ready.store(true, std::memory_order_release);
   g_frameWorker.prepareAllowed = false;
   g_frameWorker.started = true;
+  webgpu::mark_device_shared();
   g_frameWorker.thread = std::thread(frame_worker_main);
   Log.info("Enabled bounded asynchronous frame submission worker");
 }
@@ -1194,6 +1195,7 @@ void ensure_presenter_started() {
   }
   g_presenter.stop = false;
   g_presenter.presenting = false;
+  webgpu::mark_device_shared();
   g_presenter.thread = std::thread(presenter_main);
   g_presenter.started = true;
   g_presenterStarted.store(true, std::memory_order_release);

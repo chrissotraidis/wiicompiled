@@ -1432,6 +1432,7 @@ void initialize_pipeline_cache() {
     g_hasPipelineThread = false;
   } else {
     g_hasPipelineThread = true;
+    webgpu::mark_device_shared();
     const size_t workerCount = pipeline_worker_count();
     g_pipelineThreads.reserve(workerCount);
     for (size_t i = 0; i < workerCount; ++i) {

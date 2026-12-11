@@ -6,8 +6,10 @@
 #include "host_context.h"
 #include "runtime_log.h"
 
-// Defined in hle/os/os_thread.cpp.
+// Defined in hle/os/os_thread.cpp and hle/os/os_interrupt.cpp.
 extern "C" void OSExitThread_HLE_801aa0f0(CpuContext* ctx);
+bool OS_HLE_InterruptsEnabled() noexcept;
+extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level);
 
 #include <algorithm>
 #include <array>
@@ -636,8 +638,14 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
         MkwApplyHostNiMode(cpu->fpscr);
     }
 
+    // Carry the guest interrupt-enable state across thread switches (DriftDroid parity P2,
+    // adapted from dorPXP/driftdroid ef99dbe runtime/src/fiber_manager.cpp, GPL-3.0). Without this,
+    // a preempted thread resumes with interrupts disabled, delaying retraces, alarms and audio.
+    const bool interruptsEnabledAtSwitch = OS_HLE_InterruptsEnabled();
+
     // Switch to the target fiber (the target fiber will load its own context)
     HostContext::Switch(fiberHandle);
+    OS__RestoreInterrupts_801a65d4(interruptsEnabledAtSwitch ? 1 : 0);
 #if defined(__ANDROID__)
     ServicePendingAuroraEventsOnScheduler();
 #endif

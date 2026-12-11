@@ -86,6 +86,10 @@ uint32_t g_adapterMaxInterStageVariables;
 // Written by Dawn's device-loss callback and consumed at ordered frame boundaries. Keep the
 // callback free of logging, allocation, teardown and renderer state mutation.
 static std::atomic_bool g_deviceLost{false};
+static std::atomic_bool g_deviceLostRecoverable{false};
+static std::atomic_bool g_deviceRecoveryAttempted{false};
+static std::atomic_bool g_deviceShared{false};
+static AuroraBackend g_lastInitializedBackend{BACKEND_AUTO};
 static std::atomic<wgpu::DeviceLostReason> g_deviceLostReason{wgpu::DeviceLostReason::Unknown};
 // The reason enum is almost always `Unknown`, while Dawn's message carries the real cause, so
 // keep a truncated copy. Written with a plain memcpy, published by the g_deviceLost store.
@@ -641,7 +645,9 @@ bool initialize(AuroraBackend auroraBackend) {
   g_queue = {};
   g_device = {};
   g_deviceLostReason.store(wgpu::DeviceLostReason::Unknown, std::memory_order_relaxed);
+  g_deviceLostRecoverable.store(false, std::memory_order_release);
   g_deviceLost.store(false, std::memory_order_release);
+  g_lastInitializedBackend = auroraBackend;
   g_adapter = {};
   g_backendType = wgpu::BackendType::Undefined;
   {
@@ -659,22 +665,35 @@ bool initialize(AuroraBackend auroraBackend) {
         .compatibleSurface = g_surface,
     };
     options.nextInChain = chain;
-    event(Boundary::Adapter, "begin", static_cast<int>(backend));
-    const auto future = g_instance.RequestAdapter(
-        &options, wgpu::CallbackMode::WaitAnyOnly,
-        [](wgpu::RequestAdapterStatus status, wgpu::Adapter adapter, wgpu::StringView message) {
-          event(Boundary::Adapter, status == wgpu::RequestAdapterStatus::Success ? "ready" : "rejected",
-                static_cast<int>(status), std::string_view(message));
-          if (status == wgpu::RequestAdapterStatus::Success) {
-            g_adapter = std::move(adapter);
-          } else {
-            Log.warn("Adapter request failed: {}", message);
-            const std::string_view reason{message};
-            SDL_SetError("Graphics adapter unavailable: %.*s",
-                         static_cast<int>(std::min<size_t>(reason.size(), 512)), reason.data());
-          }
-        });
-    const auto status = g_instance.WaitAny(future, 5000000000);
+    const auto attempt = [&]() {
+      event(Boundary::Adapter, "begin", static_cast<int>(backend));
+      const auto future = g_instance.RequestAdapter(
+          &options, wgpu::CallbackMode::WaitAnyOnly,
+          [](wgpu::RequestAdapterStatus status, wgpu::Adapter adapter, wgpu::StringView message) {
+            event(Boundary::Adapter, status == wgpu::RequestAdapterStatus::Success ? "ready" : "rejected",
+                  static_cast<int>(status), std::string_view(message));
+            if (status == wgpu::RequestAdapterStatus::Success) {
+              g_adapter = std::move(adapter);
+            } else {
+              Log.warn("Adapter request failed: {}", message);
+              const std::string_view reason{message};
+              SDL_SetError("Graphics adapter unavailable: %.*s",
+                           static_cast<int>(std::min<size_t>(reason.size(), 512)), reason.data());
+            }
+          });
+      return g_instance.WaitAny(future, 5000000000);
+    };
+    auto status = attempt();
+#if defined(__ANDROID__) && defined(WEBGPU_DAWN)
+    // Budget mobile GPUs (PowerVR GE8320, older Mali-T8xx, older Adreno) can miss a WebGPU Core
+    // feature or limit while still supporting Vulkan at Dawn's Compatibility level (adapted from
+    // dorPXP/driftdroid 63d48fa, GPL-3.0; #304, #609).
+    if (status == wgpu::WaitStatus::Success && !g_adapter && backend == wgpu::BackendType::Vulkan) {
+      Log.warn("No Core-level Vulkan adapter; retrying at the Compatibility level");
+      options.featureLevel = wgpu::FeatureLevel::Compatibility;
+      status = attempt();
+    }
+#endif
     if (status != wgpu::WaitStatus::Success) {
       event(Boundary::Adapter, "wait_failed", static_cast<int>(status));
       Log.error("Failed to create {} adapter: {}", magic_enum::enum_name(backend),
@@ -766,9 +785,23 @@ bool initialize(AuroraBackend auroraBackend) {
   uint32_t maxTextureDimension2D = 0;
   {
     wgpu::Limits supportedLimits{};
+#if defined(__ANDROID__) && defined(WEBGPU_DAWN)
+    // Compatibility-level Vulkan adapters default to 0 vertex/fragment storage buffers unless
+    // explicitly requested via CompatibilityModeLimits (adapted from dorPXP/driftdroid 63d48fa, GPL-3.0).
+    wgpu::CompatibilityModeLimits supportedCompatLimits{};
+    supportedLimits.nextInChain = &supportedCompatLimits;
+#endif
     g_adapter.GetLimits(&supportedLimits);
     maxTextureDimension2D = supportedLimits.maxTextureDimension2D;
+#if defined(__ANDROID__) && defined(WEBGPU_DAWN)
+    wgpu::CompatibilityModeLimits requiredCompatLimits{};
+    requiredCompatLimits.maxStorageBuffersInVertexStage = supportedCompatLimits.maxStorageBuffersInVertexStage;
+    requiredCompatLimits.maxStorageBuffersInFragmentStage = supportedCompatLimits.maxStorageBuffersInFragmentStage;
+#endif
     const wgpu::Limits requiredLimits{
+#if defined(__ANDROID__) && defined(WEBGPU_DAWN)
+        .nextInChain = &requiredCompatLimits,
+#endif
         // Use "best" supported limits
         .maxTextureDimension1D = supportedLimits.maxTextureDimension1D == 0 ? WGPU_LIMIT_U32_UNDEFINED
                                                                             : supportedLimits.maxTextureDimension1D,
@@ -918,6 +951,11 @@ bool initialize(AuroraBackend auroraBackend) {
                                              }
                                              g_deviceLostMessage[copied] = '\0';
                                              g_deviceLostReason.store(reason, std::memory_order_relaxed);
+                                             // Transient Android boot-time surface invalidation can be recovered once
+                                             // before worker threads share the device (adapted from dorPXP/driftdroid 63d48fa, GPL-3.0).
+                                             if (text.find("SURFACE_LOST") != std::string_view::npos) {
+                                               g_deviceLostRecoverable.store(true, std::memory_order_release);
+                                             }
                                              g_deviceLost.store(true, std::memory_order_release);
                                            });
     const auto future =
@@ -1014,6 +1052,8 @@ bool initialize(AuroraBackend auroraBackend) {
   return true;
 }
 
+void mark_device_shared() noexcept { g_deviceShared.store(true, std::memory_order_release); }
+
 void fail_if_device_lost() noexcept {
   if (!g_deviceLost.load(std::memory_order_acquire)) {
     return;
@@ -1023,6 +1063,26 @@ void fail_if_device_lost() noexcept {
   // rest wait for termination instead of submitting more work to a lost device.
   static std::mutex fatalMutex;
   const std::lock_guard lock(fatalMutex);
+  if (!g_deviceLost.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  // Only attempt one-time boot recovery before worker threads share g_device/g_queue.
+  if (g_deviceLostRecoverable.load(std::memory_order_acquire) &&
+      g_deviceShared.load(std::memory_order_acquire)) {
+    Log.warn("WebGPU device lost to a transient-looking cause (lost surface) after other threads started "
+             "using it; recovery is not safe now");
+  } else if (g_deviceLostRecoverable.load(std::memory_order_acquire) &&
+             !g_deviceRecoveryAttempted.exchange(true, std::memory_order_acq_rel)) {
+    Log.warn("WebGPU device lost to a transient-looking cause (lost surface); attempting one-time recovery");
+    if (initialize(g_lastInitializedBackend)) {
+      Log.info("WebGPU device recovered");
+      return;
+    }
+    Log.error("WebGPU device recovery attempt failed; treating the original loss as fatal");
+    g_deviceLost.store(true, std::memory_order_release);
+  }
+
   const auto reason = g_deviceLostReason.load(std::memory_order_relaxed);
   const char* const detail = g_deviceLostMessage.data();
   if (detail[0] != '\0') {
