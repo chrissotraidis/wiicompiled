@@ -617,9 +617,6 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
     
     KartPadSchedOnSwitch(guestThreadAddr);
 
-    // Store CPU context pointer for the target fiber to use
-    s_cpuContext = cpu;
-    
     // Check if we're already on the target fiber (e.g., switching to main thread
     // when we're already on the scheduler fiber)
     if (HostContext::IsCurrent(fiberHandle)) {
@@ -630,12 +627,17 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
         return;
     }
 
+    // A callback can schedule another guest thread while running on a stack-local
+    // CpuContext. Preserve the interrupted file separately from the callback's.
+    CpuContext& threadFile = GetPersistentCpuContext();
+    s_cpuContext = &threadFile;
+    const bool fromCallback = cpu && cpu != &threadFile;
+    CpuContext interruptedFile;
+    if (fromCallback) {
+        interruptedFile = threadFile;
+    }
     if (cpu && haveTargetContext) {
-        *cpu = targetContext;
-        // FPSCR travels with the guest-thread context, and its NI bit is
-        // modeled through the per-host-thread MXCSR; every context restore
-        // must re-mirror it.
-        MkwApplyHostNiMode(cpu->fpscr);
+        threadFile = targetContext;
     }
 
     // Carry the guest interrupt-enable state across thread switches (DriftDroid parity P2,
@@ -644,7 +646,13 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
     const bool interruptsEnabledAtSwitch = OS_HLE_InterruptsEnabled();
 
     // Switch to the target fiber (the target fiber will load its own context)
-    HostContext::Switch(fiberHandle);
+    {
+        CpuContextScope targetScope(&threadFile);
+        HostContext::Switch(fiberHandle);
+        if (fromCallback) {
+            threadFile = interruptedFile;
+        }
+    }
     OS__RestoreInterrupts_801a65d4(interruptsEnabledAtSwitch ? 1 : 0);
 #if defined(__ANDROID__)
     ServicePendingAuroraEventsOnScheduler();
@@ -789,11 +797,8 @@ void GuestFiberManager::FiberProc(void* param)
         entryArg = fiber->entryArg;
     }
     
-    // Get the CPU context
-    CpuContext* cpu = s_cpuContext;
-    if (!cpu) {
-        cpu = &GetPersistentCpuContext();
-    }
+    // A new thread can outlive the callback that first scheduled it.
+    CpuContext* cpu = s_cpuContext ? s_cpuContext : &GetPersistentCpuContext();
     
     // Guest OSContext: r2 (TOC/SDA2) at 0x08, r13 (SDA) at 0x34. Both must load correctly or
     // translated code loses access to global/static data.
