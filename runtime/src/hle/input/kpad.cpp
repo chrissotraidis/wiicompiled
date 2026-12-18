@@ -1057,11 +1057,13 @@ extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t co
         (ReadClassicButtons(chan) | pendingClassic);
     auto stick = fixtureActive ? ClassicStickForGhost(ghost) :
                                  ReadClassicLeftStick(chan);
+    std::array<float, 2> rightStick{0.0f, 0.0f};
 #if defined(__APPLE__) && TARGET_OS_IOS
     if (!fixtureActive && mobileConnected) {
         classicHold |= mobileInput.buttons;
         hold |= CoreButtonsForClassic(mobileInput.buttons);
         stick = {mobileInput.leftStickX, mobileInput.leftStickY};
+        rightStick = {mobileInput.rightStickX, mobileInput.rightStickY};
     }
 #endif
     const uint32_t previous = g_previousButtons[chan];
@@ -1083,6 +1085,10 @@ extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t co
     try {
         WriteClassicStatus(statusPtr, hold, trigger, release, classicHold,
                            classicTrigger, classicRelease, stick);
+#if defined(__APPLE__) && TARGET_OS_IOS
+        Memory::WriteFloat32(statusPtr + 0x74, rightStick[0]);
+        Memory::WriteFloat32(statusPtr + 0x78, rightStick[1]);
+#endif
     } catch (const Memory::AccessViolation&) {
         return 0;
     }
@@ -1152,11 +1158,13 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
             (ReadClassicButtons(chan) | pendingClassic);
         auto stick = fixtureActive ? ClassicStickForGhost(ghost) :
                                           ReadClassicLeftStick(chan);
+        std::array<float, 2> rightStick{0.0f, 0.0f};
 #if defined(__APPLE__) && TARGET_OS_IOS
         if (!fixtureActive && mobileConnected) {
             classicButtons |= mobileInput.buttons;
             coreButtons |= CoreButtonsForClassic(mobileInput.buttons);
             stick = {mobileInput.leftStickX, mobileInput.leftStickY};
+            rightStick = {mobileInput.rightStickX, mobileInput.rightStickY};
         }
 #endif
         Memory::Write16(statusPtr + 0x00,
@@ -1167,6 +1175,12 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
         const auto stickY = static_cast<int16_t>(stick[1] * 511.0f);
         Memory::Write16(statusPtr + 0x2C, static_cast<uint16_t>(stickX));
         Memory::Write16(statusPtr + 0x2E, static_cast<uint16_t>(stickY));
+#if defined(__APPLE__) && TARGET_OS_IOS
+        const auto rightStickX = static_cast<int16_t>(rightStick[0] * 511.0f);
+        const auto rightStickY = static_cast<int16_t>(rightStick[1] * 511.0f);
+        Memory::Write16(statusPtr + 0x30, static_cast<uint16_t>(rightStickX));
+        Memory::Write16(statusPtr + 0x32, static_cast<uint16_t>(rightStickY));
+#endif
         // In Mario Kart's 2008 SDK this byte follows the 0x36-byte WPADCLStatus.
         Memory::Write8(statusPtr + 0x36, kWpadFormatClassic);
     } catch (const Memory::AccessViolation&) {
