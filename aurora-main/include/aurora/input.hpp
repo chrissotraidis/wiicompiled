@@ -35,6 +35,8 @@ struct StandardGamepadState {
   uint32_t buttons = 0;
   int16_t leftX = 0;
   int16_t leftY = 0;
+  int16_t rightX = 0;
+  int16_t rightY = 0;
   int16_t leftTrigger = 0;
   int16_t rightTrigger = 0;
   uint16_t vendor = 0;

@@ -530,6 +530,8 @@ bool read_standard_gamepad_state(uint32_t player, bool allowSingleUnassigned,
   controller->m_standardButtonPresses = 0;
   state->leftX = controller->m_standardLeftX;
   state->leftY = controller->m_standardLeftY;
+  state->rightX = controller->m_standardRightX;
+  state->rightY = controller->m_standardRightY;
   state->leftTrigger = controller->m_standardLeftTrigger;
   state->rightTrigger = controller->m_standardRightTrigger;
   state->vendor = SDL_GetGamepadVendor(controller->m_controller);
@@ -703,6 +705,8 @@ void sample_standard_gamepad_state(GameController& controller) noexcept {
   }
   controller.m_standardLeftX = SDL_GetGamepadAxis(controller.m_controller, SDL_GAMEPAD_AXIS_LEFTX);
   controller.m_standardLeftY = SDL_GetGamepadAxis(controller.m_controller, SDL_GAMEPAD_AXIS_LEFTY);
+  controller.m_standardRightX = SDL_GetGamepadAxis(controller.m_controller, SDL_GAMEPAD_AXIS_RIGHTX);
+  controller.m_standardRightY = SDL_GetGamepadAxis(controller.m_controller, SDL_GAMEPAD_AXIS_RIGHTY);
   controller.m_standardLeftTrigger = SDL_GetGamepadAxis(controller.m_controller, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
   controller.m_standardRightTrigger = SDL_GetGamepadAxis(controller.m_controller, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
 }
@@ -732,6 +736,8 @@ void update_standard_gamepad_axis(Uint32 instance, Uint8 axis, Sint16 value) noe
   switch (static_cast<SDL_GamepadAxis>(axis)) {
   case SDL_GAMEPAD_AXIS_LEFTX: it->second.m_standardLeftX = value; break;
   case SDL_GAMEPAD_AXIS_LEFTY: it->second.m_standardLeftY = value; break;
+  case SDL_GAMEPAD_AXIS_RIGHTX: it->second.m_standardRightX = value; break;
+  case SDL_GAMEPAD_AXIS_RIGHTY: it->second.m_standardRightY = value; break;
   case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: it->second.m_standardLeftTrigger = value; break;
   case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: it->second.m_standardRightTrigger = value; break;
   default: break;

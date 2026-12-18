@@ -9,6 +9,7 @@
 
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_timer.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -52,25 +53,7 @@ void AudioBackend::SetPausedForHost(bool paused) {
     }
 }
 
-bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channels) {
-    if (m_initialized && m_sampleRate == sampleRate && m_channels == channels) {
-        return true;
-    }
-
-    if (m_stream) {
-        SDL_DestroyAudioStream(m_stream);
-        m_stream = nullptr;
-    }
-
-#if TARGET_OS_IOS
-    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
-#endif
-
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-        RT_LOG(RT_TAG_AUDIO) << "SDL_InitSubSystem(SDL_INIT_AUDIO) failed: " << SDL_GetError() << std::endl;
-        return false;
-    }
-
+bool AudioBackend::OpenPlaybackStreamLocked(uint32_t sampleRate, uint32_t channels) {
     SDL_AudioSpec spec{};
     spec.format = SDL_AUDIO_S16LE;
     spec.channels = static_cast<int>(channels);
@@ -98,6 +81,144 @@ bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channel
     m_spec = spec;
     m_sampleRate = sampleRate;
     m_channels = channels;
+    return true;
+}
+
+#if defined(__ANDROID__)
+bool SDLCALL AudioBackend::HandleAndroidLifecycleEvent(void* userdata, SDL_Event* event) {
+    if (userdata && event) {
+        static_cast<AudioBackend*>(userdata)->OnAndroidLifecycleEvent(*event);
+    }
+    return true;
+}
+
+void AudioBackend::OnAndroidLifecycleEvent(const SDL_Event& event) {
+    if (event.type == SDL_EVENT_AUDIO_DEVICE_REMOVED) {
+        // Lock-free: may fire synchronously from inside SDL audio teardown/open.
+        m_needsSubsystemReset.store(true, std::memory_order_release);
+        return;
+    }
+    if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+        m_suspendedForBackground.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stream) {
+            // Close AAudio cleanly before Android pauses the process so AudioServer
+            // disconnect cannot leave SDL's default playback device in a permanent
+            // zombie or stalled-semaphore state on resume (#633).
+            SDL_DestroyAudioStream(m_stream);
+            m_stream = nullptr;
+            RT_LOG(RT_TAG_AUDIO) << "[KartPadAudio] suspended for background (playback stream closed)" << std::endl;
+        }
+        return;
+    }
+    if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        m_suspendedForBackground.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_nextReopenAttemptMs = 0;
+        if (m_initialized && m_sampleRate != 0 && m_channels != 0) {
+            EnsureAndroidStreamActiveLocked();
+        }
+    }
+}
+
+bool AudioBackend::ResetAudioSubsystemLocked() {
+    if (m_stream) {
+        SDL_DestroyAudioStream(m_stream);
+        m_stream = nullptr;
+    }
+    int refCount = 0;
+    while (SDL_WasInit(SDL_INIT_AUDIO) != 0 && refCount < 8) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        ++refCount;
+    }
+    if (refCount == 0) {
+        refCount = 1;
+    }
+    bool ok = true;
+    for (int i = 0; i < refCount; ++i) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            RT_LOG(RT_TAG_AUDIO) << "[KartPadAudio] SDL_InitSubSystem reset failed: " << SDL_GetError() << std::endl;
+            ok = false;
+            break;
+        }
+    }
+    RT_LOG(RT_TAG_AUDIO) << "[KartPadAudio] reset audio subsystem after device removal (refcount="
+                         << refCount << ", ok=" << (ok ? "true" : "false") << ")" << std::endl;
+    return ok;
+}
+
+bool AudioBackend::EnsureAndroidStreamActiveLocked() {
+    if (m_suspendedForBackground.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const bool needsReset = m_needsSubsystemReset.exchange(false, std::memory_order_acq_rel);
+    if (needsReset) {
+        if (!ResetAudioSubsystemLocked()) {
+            m_needsSubsystemReset.store(true, std::memory_order_release);
+            m_nextReopenAttemptMs = SDL_GetTicks() + 250u;
+            return false;
+        }
+    }
+    if (m_stream) {
+        return true;
+    }
+    const uint64_t now = SDL_GetTicks();
+    if (m_nextReopenAttemptMs != 0 && now < m_nextReopenAttemptMs) {
+        return false;
+    }
+    if (OpenPlaybackStreamLocked(m_sampleRate, m_channels)) {
+        m_nextReopenAttemptMs = 0;
+        RT_LOG(RT_TAG_AUDIO) << "[KartPadAudio] reopened playback stream: " << m_sampleRate
+                             << " Hz, " << m_channels << " channels, gain=" << EffectiveGainLocked()
+                             << std::endl;
+        return true;
+    }
+    m_nextReopenAttemptMs = now + 250u;
+    return false;
+}
+#endif
+
+bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channels) {
+#if defined(__ANDROID__)
+    if (!m_eventWatchRegistered) {
+        m_eventWatchRegistered = SDL_AddEventWatch(&AudioBackend::HandleAndroidLifecycleEvent, this);
+    }
+    if (m_suspendedForBackground.load(std::memory_order_acquire)) {
+        m_sampleRate = sampleRate;
+        m_channels = channels;
+        m_initialized = true;
+        return true;
+    }
+    if (m_initialized && m_sampleRate == sampleRate && m_channels == channels) {
+        if (!m_stream || m_needsSubsystemReset.load(std::memory_order_acquire)) {
+            EnsureAndroidStreamActiveLocked();
+        }
+        return true;
+    }
+#else
+    if (m_initialized && m_sampleRate == sampleRate && m_channels == channels) {
+        return true;
+    }
+#endif
+
+    if (m_stream) {
+        SDL_DestroyAudioStream(m_stream);
+        m_stream = nullptr;
+    }
+
+#if TARGET_OS_IOS
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
+#endif
+
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        RT_LOG(RT_TAG_AUDIO) << "SDL_InitSubSystem(SDL_INIT_AUDIO) failed: " << SDL_GetError() << std::endl;
+        return false;
+    }
+
+    if (!OpenPlaybackStreamLocked(sampleRate, channels)) {
+        return false;
+    }
+
     m_initialized = true;
     RT_LOG(RT_TAG_AUDIO) << "host playback active: " << sampleRate << " Hz, "
                          << channels << " channels, gain=" << EffectiveGainLocked()
@@ -112,6 +233,15 @@ bool AudioBackend::Init(uint32_t sampleRate, uint32_t channels) {
 
 void AudioBackend::Shutdown() {
     std::lock_guard<std::mutex> lock(m_mutex);
+#if defined(__ANDROID__)
+    if (m_eventWatchRegistered) {
+        SDL_RemoveEventWatch(&AudioBackend::HandleAndroidLifecycleEvent, this);
+        m_eventWatchRegistered = false;
+    }
+    m_suspendedForBackground.store(false, std::memory_order_release);
+    m_needsSubsystemReset.store(false, std::memory_order_release);
+    m_nextReopenAttemptMs = 0;
+#endif
     if (m_queueChecks != 0) {
         const int queued = m_stream ? SDL_GetAudioStreamQueued(m_stream) : -1;
         LogQueueTelemetryLocked(queued, true);
@@ -209,6 +339,16 @@ bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
+#if defined(__ANDROID__)
+    if (m_suspendedForBackground.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (m_initialized && (!m_stream || m_needsSubsystemReset.load(std::memory_order_acquire))) {
+        if (!EnsureAndroidStreamActiveLocked()) {
+            return true;
+        }
+    }
+#endif
     if (!m_initialized || !m_stream) {
         return false;
     }
@@ -240,7 +380,14 @@ bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
     }
     if (!SDL_PutAudioStreamData(m_stream, m_convertBuffer.data(), lenBytes)) {
         RT_LOG(RT_TAG_AUDIO) << "SDL_PutAudioStreamData failed: " << SDL_GetError() << std::endl;
+#if defined(__ANDROID__)
+        SDL_DestroyAudioStream(m_stream);
+        m_stream = nullptr;
+        m_needsSubsystemReset.store(true, std::memory_order_release);
+        return true;
+#else
         return false;
+#endif
     }
     m_submittedBytes += static_cast<uint64_t>(lenBytes);
     if (!m_reportedAudibleBlock) {
@@ -265,6 +412,16 @@ bool AudioBackend::PushSamplesLE16(const int16_t* samples, size_t sampleCount) {
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
+#if defined(__ANDROID__)
+    if (m_suspendedForBackground.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (m_initialized && (!m_stream || m_needsSubsystemReset.load(std::memory_order_acquire))) {
+        if (!EnsureAndroidStreamActiveLocked()) {
+            return true;
+        }
+    }
+#endif
     if (!m_initialized || !m_stream) {
         return false;
     }
@@ -275,7 +432,14 @@ bool AudioBackend::PushSamplesLE16(const int16_t* samples, size_t sampleCount) {
     }
     if (!SDL_PutAudioStreamData(m_stream, samples, lenBytes)) {
         RT_LOG(RT_TAG_AUDIO) << "SDL_PutAudioStreamData failed: " << SDL_GetError() << std::endl;
+#if defined(__ANDROID__)
+        SDL_DestroyAudioStream(m_stream);
+        m_stream = nullptr;
+        m_needsSubsystemReset.store(true, std::memory_order_release);
+        return true;
+#else
         return false;
+#endif
     }
     m_submittedBytes += static_cast<uint64_t>(lenBytes);
     if (!m_reportedAudibleBlock) {

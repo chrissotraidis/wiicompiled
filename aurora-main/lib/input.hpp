@@ -28,6 +28,8 @@ struct GameController {
   uint32_t m_standardButtonPresses = 0;
   int16_t m_standardLeftX = 0;
   int16_t m_standardLeftY = 0;
+  int16_t m_standardRightX = 0;
+  int16_t m_standardRightY = 0;
   int16_t m_standardLeftTrigger = 0;
   int16_t m_standardRightTrigger = 0;
   bool m_standardRumbleEnabled = false;

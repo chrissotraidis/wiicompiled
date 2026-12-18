@@ -724,6 +724,8 @@ kartpad::android::ClassicInputState ReadAndroidClassicInput(uint32_t chan)
         (snapshot.rightTrigger >= kartpad::android::kTriggerThreshold ? kartpad::android::kGamepadRightTrigger : 0u);
     raw.left_x = snapshot.leftX;
     raw.left_y = snapshot.leftY;
+    raw.right_x = snapshot.rightX;
+    raw.right_y = snapshot.rightY;
     // Rotate a lone sideways Joy-Con first so remapping applies to its grip.
     raw = RotateSidewaysJoyCon(raw, snapshot.vendor, snapshot.product);
     raw.buttons = ApplyControllerButtonMapping(raw.buttons, ReadControllerButtonMapping());
@@ -1199,11 +1201,13 @@ extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t co
         (ReadClassicButtons(chan) | pendingClassic);
     auto stick = fixtureActive ? ClassicStickForGhost(ghost) :
                                  ReadClassicLeftStick(chan);
+    std::array<float, 2> rightStick{0.0f, 0.0f};
 #if defined(__APPLE__) && TARGET_OS_IOS
     if (!fixtureActive && mobileConnected) {
         classicHold |= mobileInput.buttons;
         hold |= CoreButtonsForClassic(mobileInput.buttons);
         stick = {mobileInput.leftStickX, mobileInput.leftStickY};
+        rightStick = {mobileInput.rightStickX, mobileInput.rightStickY};
     }
 #endif
 #if defined(__ANDROID__)
@@ -1211,12 +1215,15 @@ extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t co
         classicHold |= androidInput.buttons;
         hold |= CoreButtonsForClassic(androidInput.buttons);
         stick = {androidInput.left_stick_x, androidInput.left_stick_y};
+        rightStick = {androidInput.right_stick_x, androidInput.right_stick_y};
     }
     if (!fixtureActive && touchConnected) {
         classicHold |= touchInput.buttons;
         hold |= CoreButtonsForClassic(touchInput.buttons);
         stick = {StrongerAxis(stick[0], touchInput.left_stick_x),
                  StrongerAxis(stick[1], touchInput.left_stick_y)};
+        rightStick = {StrongerAxis(rightStick[0], touchInput.right_stick_x),
+                      StrongerAxis(rightStick[1], touchInput.right_stick_y)};
     }
 #endif
     const uint32_t previous = g_previousButtons[chan];
@@ -1238,9 +1245,9 @@ extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t co
     try {
         WriteClassicStatus(statusPtr, hold, trigger, release, classicHold,
                            classicTrigger, classicRelease, stick);
-#if defined(__ANDROID__)
-        Memory::WriteFloat32(statusPtr + 0x74, touchInput.right_stick_x);
-        Memory::WriteFloat32(statusPtr + 0x78, touchInput.right_stick_y);
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
+        Memory::WriteFloat32(statusPtr + 0x74, rightStick[0]);
+        Memory::WriteFloat32(statusPtr + 0x78, rightStick[1]);
 #endif
     } catch (const Memory::AccessViolation&) {
         return 0;
@@ -1324,11 +1331,13 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
             (ReadClassicButtons(chan) | pendingClassic);
         auto stick = fixtureActive ? ClassicStickForGhost(ghost) :
                                           ReadClassicLeftStick(chan);
+        std::array<float, 2> rightStick{0.0f, 0.0f};
 #if defined(__APPLE__) && TARGET_OS_IOS
         if (!fixtureActive && mobileConnected) {
             classicButtons |= mobileInput.buttons;
             coreButtons |= CoreButtonsForClassic(mobileInput.buttons);
             stick = {mobileInput.leftStickX, mobileInput.leftStickY};
+            rightStick = {mobileInput.rightStickX, mobileInput.rightStickY};
         }
 #endif
 #if defined(__ANDROID__)
@@ -1336,12 +1345,15 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
             classicButtons |= androidInput.buttons;
             coreButtons |= CoreButtonsForClassic(androidInput.buttons);
             stick = {androidInput.left_stick_x, androidInput.left_stick_y};
+            rightStick = {androidInput.right_stick_x, androidInput.right_stick_y};
         }
         if (!fixtureActive && touchConnected) {
             classicButtons |= touchInput.buttons;
             coreButtons |= CoreButtonsForClassic(touchInput.buttons);
             stick = {StrongerAxis(stick[0], touchInput.left_stick_x),
                      StrongerAxis(stick[1], touchInput.left_stick_y)};
+            rightStick = {StrongerAxis(rightStick[0], touchInput.right_stick_x),
+                          StrongerAxis(rightStick[1], touchInput.right_stick_y)};
         }
 #endif
         Memory::Write16(statusPtr + 0x00,
@@ -1352,9 +1364,9 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
         const auto stickY = static_cast<int16_t>(stick[1] * 511.0f);
         Memory::Write16(statusPtr + 0x2C, static_cast<uint16_t>(stickX));
         Memory::Write16(statusPtr + 0x2E, static_cast<uint16_t>(stickY));
-#if defined(__ANDROID__)
-        const auto rightStickX = static_cast<int16_t>(touchInput.right_stick_x * 511.0f);
-        const auto rightStickY = static_cast<int16_t>(touchInput.right_stick_y * 511.0f);
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
+        const auto rightStickX = static_cast<int16_t>(rightStick[0] * 511.0f);
+        const auto rightStickY = static_cast<int16_t>(rightStick[1] * 511.0f);
         Memory::Write16(statusPtr + 0x30, static_cast<uint16_t>(rightStickX));
         Memory::Write16(statusPtr + 0x32, static_cast<uint16_t>(rightStickY));
 #endif

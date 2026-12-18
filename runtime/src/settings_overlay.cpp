@@ -1657,6 +1657,12 @@ void RefreshHostSettings() noexcept {
                               << " showFps=" << g_showFps
                               << " fpsSize=" << fpsSize << std::endl;
     }
+    int frameInterpolationFps = 0;
+    if (kartpad::android::ConsumeFrameInterpolationFps(&frameInterpolationFps)) {
+        const uint32_t targetFps = frameInterpolationFps == 120 ? 120u : 0u;
+        aurora_set_frame_interpolation_fps(targetFps);
+        RT_LOG(RT_TAG_CONFIG) << "android runtime frameInterpolationFps=" << targetFps << std::endl;
+    }
 #endif
 }
 
@@ -1676,9 +1682,11 @@ void InitializeRuntimeSettings() noexcept {
 #if defined(__APPLE__)
     aurora_set_metalfx_spatial(g_metalFxSpatialUpscaling);
 #endif
+#if !(defined(__APPLE__) && TARGET_OS_IOS) && !defined(__ANDROID__)
     const uint32_t targetFps = kFrameInterpolationTargetFps[static_cast<size_t>(g_frameInterpolationMode)];
     LimitResolutionForFrameRate();
     aurora_set_frame_interpolation_fps(targetFps);
+#endif
     aurora_set_display_mode(static_cast<AuroraDisplayMode>(g_displayMode));
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     aurora_set_disable_copy_filter(g_disableCopyFilter);

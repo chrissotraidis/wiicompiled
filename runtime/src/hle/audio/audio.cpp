@@ -81,7 +81,9 @@ bool PushAudioBlock(uint32_t startAddr, uint32_t length) {
     }
 
     if (src) {
-        return AudioBackend::Instance().PushWiiAiSamplesBE16(src, bytes);
+        // Guest DMA read succeeded; do not disable Wii AI DMA on a transient host audio drop.
+        (void)AudioBackend::Instance().PushWiiAiSamplesBE16(src, bytes);
+        return true;
     }
 
     const uint32_t sampleCount = bytes / kBytesPerSample;
@@ -102,7 +104,8 @@ bool PushAudioBlock(uint32_t startAddr, uint32_t length) {
     for (uint32_t i = 0; i + 1 < sampleCount; i += 2) {
         std::swap(samples[i], samples[i + 1]);
     }
-    return AudioBackend::Instance().PushSamplesLE16(samples.data(), samples.size());
+    (void)AudioBackend::Instance().PushSamplesLE16(samples.data(), samples.size());
+    return true;
 }
 
 } // namespace
