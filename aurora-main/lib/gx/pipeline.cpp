@@ -31,15 +31,22 @@ struct CachedShaderModule {
 
 std::mutex sShaderModuleCacheMutex;
 absl::flat_hash_map<ShaderConfig, std::shared_ptr<CachedShaderModule>, ShaderConfigHash> sShaderModuleCache;
-// Dawn keeps a shader module's WGSL/Tint AST alive as long as the application holds a reference.
-// Join concurrent callers building the same shader, then drop the map entry once the last caller
-// finishes building its pipeline (adapted from dorPXP/driftdroid 63d48fa, GPL-3.0; #339, #614).
+// Keep a small bounded working set of recently compiled ShaderModules during active pipeline
+// bursts (race starts, leaderboard/UI transitions, prewarm) so pipelines sharing a ShaderConfig
+// reuse the compiled module instead of re-running WGSL/Tint lowering, while clearing completely
+// when prewarm drains and on scene transitions so Tint AST RAM returns to zero (#510, #614, #637).
+constexpr size_t kShaderModuleCacheLimit = 32;
+
 std::shared_ptr<CachedShaderModule> acquire_shader_module(const ShaderConfig& config) {
   std::shared_ptr<CachedShaderModule> entry;
   {
     std::unique_lock lock{sShaderModuleCacheMutex};
     const auto it = sShaderModuleCache.find(config);
     if (it == sShaderModuleCache.end()) {
+      if (sShaderModuleCache.size() >= kShaderModuleCacheLimit) {
+        absl::erase_if(sShaderModuleCache,
+                       [](const auto& item) { return !item.second->compiling && item.second.use_count() == 1; });
+      }
       entry = std::make_shared<CachedShaderModule>();
       sShaderModuleCache.emplace(config, entry);
     } else {
@@ -58,31 +65,17 @@ std::shared_ptr<CachedShaderModule> acquire_shader_module(const ShaderConfig& co
   entry->ready.notify_all();
   return entry;
 }
-
-void release_shader_module(const ShaderConfig& config, std::shared_ptr<CachedShaderModule>& entry) {
-  std::lock_guard lock{sShaderModuleCacheMutex};
-  // The map holds one reference and this caller one; anyone else still building holds more.
-  if (entry.use_count() == 2) {
-    const auto it = sShaderModuleCache.find(config);
-    if (it != sShaderModuleCache.end() && it->second == entry) {
-      sShaderModuleCache.erase(it);
-    }
-  }
-  entry.reset();
-}
 } // namespace
 
 wgpu::RenderPipeline create_pipeline(const PipelineConfig& config) {
   ZoneScoped;
   auto shader = acquire_shader_module(config.shaderConfig);
-  auto pipeline = build_pipeline(config, {}, shader->module, "GX Pipeline");
-  release_shader_module(config.shaderConfig, shader);
-  return pipeline;
+  return build_pipeline(config, {}, shader->module, "GX Pipeline");
 }
 
 void clear_shader_module_cache() {
   std::lock_guard lock{sShaderModuleCacheMutex};
-  sShaderModuleCache.clear();
+  absl::erase_if(sShaderModuleCache, [](const auto& item) { return !item.second->compiling; });
 }
 
 // Producer-side input/binding records cannot establish that render() issued a
