@@ -1176,6 +1176,7 @@ static void note_pipeline_queue_drained() {
   // every drained burst stalls the device lock mid-race. Later first-use compiles are
   // covered by the shutdown serialize.
   webgpu::serialize_pipeline_caches();
+  gx::clear_shader_module_cache();
   const auto elapsed =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_prewarmStart);
   const auto stats = webgpu::blob_cache_stats();
@@ -1455,6 +1456,7 @@ uint32_t pipeline_scene_generation() noexcept {
 }
 
 void set_pipeline_scene(uint64_t scene) noexcept {
+  gx::clear_shader_module_cache();
   {
     std::scoped_lock guard{g_pipelineMutex};
     // A second load of the same course is a new visit and must replay and
