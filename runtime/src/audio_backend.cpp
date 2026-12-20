@@ -85,6 +85,21 @@ bool AudioBackend::OpenPlaybackStreamLocked(uint32_t sampleRate, uint32_t channe
 }
 
 #if defined(__ANDROID__)
+namespace {
+std::atomic<bool> g_resettingAudioSubsystem{false};
+uint64_t g_nextSubsystemResetAttemptMs = 0;
+constexpr uint64_t kSubsystemResetCooldownMs = 1000u;
+
+struct ResettingAudioSubsystemGuard {
+    ResettingAudioSubsystemGuard() {
+        g_resettingAudioSubsystem.store(true, std::memory_order_release);
+    }
+    ~ResettingAudioSubsystemGuard() {
+        g_resettingAudioSubsystem.store(false, std::memory_order_release);
+    }
+};
+} // namespace
+
 bool SDLCALL AudioBackend::HandleAndroidLifecycleEvent(void* userdata, SDL_Event* event) {
     if (userdata && event) {
         static_cast<AudioBackend*>(userdata)->OnAndroidLifecycleEvent(*event);
@@ -94,6 +109,13 @@ bool SDLCALL AudioBackend::HandleAndroidLifecycleEvent(void* userdata, SDL_Event
 
 void AudioBackend::OnAndroidLifecycleEvent(const SDL_Event& event) {
     if (event.type == SDL_EVENT_AUDIO_DEVICE_REMOVED) {
+        // Ignore capture/microphone devices and removals emitted while we are
+        // intentionally tearing down or resetting the playback subsystem.
+        if (event.adevice.recording ||
+            m_suspendedForBackground.load(std::memory_order_acquire) ||
+            g_resettingAudioSubsystem.load(std::memory_order_acquire)) {
+            return;
+        }
         // Lock-free: may fire synchronously from inside SDL audio teardown/open.
         m_needsSubsystemReset.store(true, std::memory_order_release);
         return;
@@ -102,6 +124,7 @@ void AudioBackend::OnAndroidLifecycleEvent(const SDL_Event& event) {
         m_suspendedForBackground.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_stream) {
+            ResettingAudioSubsystemGuard guard;
             // Close AAudio cleanly before Android pauses the process so AudioServer
             // disconnect cannot leave SDL's default playback device in a permanent
             // zombie or stalled-semaphore state on resume (#633).
@@ -115,6 +138,7 @@ void AudioBackend::OnAndroidLifecycleEvent(const SDL_Event& event) {
         m_suspendedForBackground.store(false, std::memory_order_release);
         std::lock_guard<std::mutex> lock(m_mutex);
         m_nextReopenAttemptMs = 0;
+        g_nextSubsystemResetAttemptMs = 0;
         if (m_initialized && m_sampleRate != 0 && m_channels != 0) {
             EnsureAndroidStreamActiveLocked();
         }
@@ -122,6 +146,7 @@ void AudioBackend::OnAndroidLifecycleEvent(const SDL_Event& event) {
 }
 
 bool AudioBackend::ResetAudioSubsystemLocked() {
+    ResettingAudioSubsystemGuard guard;
     if (m_stream) {
         SDL_DestroyAudioStream(m_stream);
         m_stream = nullptr;
@@ -142,6 +167,9 @@ bool AudioBackend::ResetAudioSubsystemLocked() {
             break;
         }
     }
+    if (ok) {
+        m_needsSubsystemReset.store(false, std::memory_order_release);
+    }
     RT_LOG(RT_TAG_AUDIO) << "[KartPadAudio] reset audio subsystem after device removal (refcount="
                          << refCount << ", ok=" << (ok ? "true" : "false") << ")" << std::endl;
     return ok;
@@ -151,18 +179,22 @@ bool AudioBackend::EnsureAndroidStreamActiveLocked() {
     if (m_suspendedForBackground.load(std::memory_order_acquire)) {
         return false;
     }
-    const bool needsReset = m_needsSubsystemReset.exchange(false, std::memory_order_acq_rel);
-    if (needsReset) {
+    const uint64_t now = SDL_GetTicks();
+    if (m_needsSubsystemReset.load(std::memory_order_acquire)) {
+        if (g_nextSubsystemResetAttemptMs != 0 && now < g_nextSubsystemResetAttemptMs) {
+            return m_stream != nullptr;
+        }
+        m_needsSubsystemReset.store(false, std::memory_order_release);
+        g_nextSubsystemResetAttemptMs = now + kSubsystemResetCooldownMs;
         if (!ResetAudioSubsystemLocked()) {
             m_needsSubsystemReset.store(true, std::memory_order_release);
-            m_nextReopenAttemptMs = SDL_GetTicks() + 250u;
+            m_nextReopenAttemptMs = now + 250u;
             return false;
         }
     }
     if (m_stream) {
         return true;
     }
-    const uint64_t now = SDL_GetTicks();
     if (m_nextReopenAttemptMs != 0 && now < m_nextReopenAttemptMs) {
         return false;
     }
@@ -241,6 +273,8 @@ void AudioBackend::Shutdown() {
     m_suspendedForBackground.store(false, std::memory_order_release);
     m_needsSubsystemReset.store(false, std::memory_order_release);
     m_nextReopenAttemptMs = 0;
+    g_resettingAudioSubsystem.store(false, std::memory_order_release);
+    g_nextSubsystemResetAttemptMs = 0;
 #endif
     if (m_queueChecks != 0) {
         const int queued = m_stream ? SDL_GetAudioStreamQueued(m_stream) : -1;
