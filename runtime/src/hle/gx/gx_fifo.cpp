@@ -488,17 +488,25 @@ void HleFifoWrite(u32 val, uint32_t sizeBytes) {
         if (IsDrawOpcode(opcode)) {
             if (g_hleGxState.fifoByteCount < 3) break;
             const uint16_t vtxCount = ReadBE16(data + 1);
+            if (vtxCount == 0) {
+                if (!consumeBytes(3, sink)) break;
+                continue;
+            }
             const GXVtxFmt vtxFmt = static_cast<GXVtxFmt>(cmd & GX_VAT_MASK_CMD);
             const GXPrimitive prim = OpcodeToGXPrimitive(cmd);
             uint32_t rawVertexSize = 0;
             if (TryGetRawDirectFifoVertexSize(vtxFmt, rawVertexSize)) {
-                const uint32_t packetBytes = 3u + static_cast<uint32_t>(vtxCount) * rawVertexSize;
-                if (g_hleGxState.fifoByteCount < packetBytes) {
-                    break;
-                }
-                if (TrySubmitRawDirectFifoDraw(data, packetBytes, prim, vtxFmt, vtxCount)) {
-                    if (!consumeBytes(packetBytes, sink)) break;
-                    continue;
+                const uint64_t packetBytes64 = 3ull + static_cast<uint64_t>(vtxCount) * rawVertexSize;
+                // Reserve 3 bytes of worst-case overshoot for 4-byte gather-pipe writes.
+                if (packetBytes64 + 3ull <= g_hleGxState.fifoBytes.size()) {
+                    const uint32_t packetBytes = static_cast<uint32_t>(packetBytes64);
+                    if (g_hleGxState.fifoByteCount < packetBytes) {
+                        break;
+                    }
+                    if (TrySubmitRawDirectFifoDraw(data, packetBytes, prim, vtxFmt, vtxCount)) {
+                        if (!consumeBytes(packetBytes, sink)) break;
+                        continue;
+                    }
                 }
             }
             if (!consumeBytes(3, sink)) break;

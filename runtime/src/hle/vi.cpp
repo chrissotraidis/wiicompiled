@@ -5,6 +5,9 @@
 #include "ppc_runtime.h"
 #include "aurora_events.h"
 #include "settings_overlay.h"
+namespace settings_overlay {
+bool FrameReadyForOverlay() noexcept;
+}
 #include "fiber_manager.h"
 #include "platform/host_platform.h"
 #include "runtime_log.h"
@@ -168,8 +171,9 @@ void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false
     if (now >= deadline) {
         return;
     }
+    const bool shouldSleepFirst = !finishWithSpin || deadline - now > spinWindow;
     const auto timerDeadline =
-        finishWithSpin && deadline - now > spinWindow ? deadline - spinWindow : deadline;
+        finishWithSpin && shouldSleepFirst ? deadline - spinWindow : deadline;
 #if defined(_WIN32)
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -184,7 +188,7 @@ void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false
         }
     };
     static thread_local HighResolutionTimer timer;
-    if (timer.handle != nullptr) {
+    if (shouldSleepFirst && timer.handle != nullptr) {
         const auto remaining100ns =
             std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(timerDeadline - now);
         LARGE_INTEGER due{};
@@ -201,7 +205,7 @@ void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false
         std::this_thread::sleep_until(deadline);
         return;
     }
-    if (Clock::now() < timerDeadline) {
+    if (shouldSleepFirst && Clock::now() < timerDeadline) {
         std::this_thread::sleep_until(timerDeadline);
     }
     // This runs only for the final fraction of a VI interval. Do not yield the
@@ -210,6 +214,10 @@ void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false
     while (Clock::now() < deadline) {
 #if defined(_WIN32)
         YieldProcessor();
+#elif defined(__aarch64__) || defined(__arm__)
+        asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        asm volatile("pause" ::: "memory");
 #endif
     }
 }
@@ -328,12 +336,20 @@ static std::atomic<bool> s_inAdvanceRetrace{false};
 // end the freshly pre-warmed empty frame and show it as a black frame group.
 static std::atomic<bool> s_presentSequenceActive{false};
 
+// KartPad #390: once the game has presented a frame since VI black was switched on,
+// keep showing that frame rather than alternating with black retrace presents.
+static std::atomic<bool> s_copiedSinceBlack{false};
+static bool s_wasBlack = false; // retrace context only
+
 void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool serviceAurora) {
     // Prevent re-entry - this can happen if OSWakeupThread triggers SelectThread
     // which goes idle and calls ProcessTimerEvents again
-    if (s_inAdvanceRetrace.exchange(true)) {
+    if (s_inAdvanceRetrace.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    struct RetraceGuard {
+        ~RetraceGuard() { s_inAdvanceRetrace.store(false, std::memory_order_release); }
+    } retraceGuard;
     
     uint32_t preCb = 0;
     uint32_t postCb = 0;
@@ -418,8 +434,8 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         if (postCb) {
             // Guard: only invoke callback if sSystem is initialized
             // The callback dereferences sSystem which must be non-null
-            uint32_t sSystemPtr = Memory::Read32(kEggSSystemAddr);
-            if (sSystemPtr != 0) {
+            uint32_t sSystemPtr = 0;
+            if (Memory::TryRead32(kEggSSystemAddr, sSystemPtr) && sSystemPtr != 0) {
                 InvokeIndirectCpu(postCb, ctx);
             }
         }
@@ -432,17 +448,28 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         const bool frameActive = g_auroraFrameActive.load(std::memory_order_acquire);
         const bool xfbMatches = (readyXfb != 0 && readyXfb == currentFb);
         const bool shouldPresentXfb = hasXfbReady && !isBlack && xfbMatches;
-        const bool shouldPresentBlack = isBlack && frameActive;
+        if (isBlack && !s_wasBlack) {
+            s_copiedSinceBlack.store(false, std::memory_order_release);
+        }
+        s_wasBlack = isBlack;
+        const bool shouldPresentBlack =
+            isBlack && frameActive && !s_copiedSinceBlack.load(std::memory_order_acquire);
         const bool shouldSubmit = frameActive && (shouldPresentXfb || shouldPresentBlack);
 
         if (shouldSubmit) {
-            if (!isBlack || settings_overlay::StartupScreenVisible()) {
-                // Normal presentation: draw overlay on top of GX content
-                settings_overlay::Draw();
+            const bool frameReady = settings_overlay::FrameReadyForOverlay();
+            if (frameReady) {
+                if (!isBlack || settings_overlay::StartupScreenVisible()) {
+                    // Normal presentation: draw overlay on top of GX content
+                    settings_overlay::Draw();
+                }
+                // Outside startup, VI black remains a pure black presentation.
+                // Unpaced: this present already runs in retrace context.
+                VI_HLE_PresentFrame(shouldPresentXfb, false);
+            } else {
+                g_auroraFrameActive.store(false, std::memory_order_release);
+                g_auroraFrameHadWork.store(false, std::memory_order_release);
             }
-            // Outside startup, VI black remains a pure black presentation.
-            // Unpaced: this present already runs in retrace context.
-            VI_HLE_PresentFrame(shouldPresentXfb, false);
         } else if (g_auroraFrameHadWork.load(std::memory_order_acquire) && !shouldPresentXfb && !isBlack) {
             // GX work is in progress but frame not complete - just poll window events
             // Don't call aurora_end_frame() as that would present incomplete work
@@ -450,8 +477,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         }
     }
 
-    // Clear re-entry guard
-    s_inAdvanceRetrace.store(false);
+    // Re-entry guard is cleared automatically by retraceGuard on all exit paths.
 }
 
 bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
@@ -508,6 +534,14 @@ void VI_HLE_PollRetrace(CpuContext* ctx) {
 void VI_HLE_ProcessRetracesDeferred(int maxToProcess) {
     if (maxToProcess <= 0 || !OS_HLE_InterruptsEnabled()) {
         return;
+    }
+
+    {
+        const auto now = Clock::now();
+        std::lock_guard<std::mutex> lock(g_viMutex);
+        if (!g_vi.initialized || now < g_vi.lastRetrace + g_vi.retraceInterval) {
+            return;
+        }
     }
 
     // This entry point runs from the middle of an arbitrary translated function
@@ -685,6 +719,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         std::lock_guard<std::mutex> lock(g_viMutex);
         g_vi.hasValidXfb = false;
         g_vi.readyXfb = 0;
+        s_copiedSinceBlack.store(true, std::memory_order_release);
     }
     // Pre-warm the next frame so subsequent GX work has a valid frame context.
     {
@@ -972,7 +1007,7 @@ extern "C" void VIGetCurrentLine_HLE_801bac48(CpuContext* ctx)
     const auto now = Clock::now();
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - last);
     uint32_t line = 0;
-    if (interval.count() > 0 && height > 0) {
+    if (elapsed.count() > 0 && interval.count() > 0 && height > 0) {
         const uint64_t scaled = static_cast<uint64_t>(elapsed.count()) * height;
         line = static_cast<uint32_t>(std::min<uint64_t>(height - 1, scaled / interval.count()));
     }

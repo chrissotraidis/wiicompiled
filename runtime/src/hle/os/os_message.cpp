@@ -45,7 +45,7 @@ static bool MsgQueueIsFull(uint32_t queuePtr)
 {
     const uint32_t used = ::Memory::Read32(queuePtr + kMsgQueueUsedOffset);
     const uint32_t count = ::Memory::Read32(queuePtr + kMsgQueueCountOffset);
-    return count != 0 && used >= count;
+    return count == 0 || used >= count;
 }
 
 static bool MsgQueueIsEmpty(uint32_t queuePtr)
@@ -132,7 +132,7 @@ int32_t MsgQueueOp(CpuContext* cpu, const char* who, uint32_t queuePtr, bool blo
             return 0;
         }
 
-        if (!block) {
+        if (!block || ::Memory::Read32(kSchedulerIdleFlagAddr) != 0) {
             cpu->gpr[3] = 0;
             OS__RestoreInterrupts_801a65d4(irqState);
             return 0;

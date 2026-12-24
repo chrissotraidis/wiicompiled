@@ -465,12 +465,12 @@ extern "C" void GX__LoadTexObj_80170f2c(uint32_t oa, uint32_t tid) {
         return;
     }
 
-    // Bind-only fast path (adapted from DriftDroid ef99dbe): when a non-palette texture object
-    // already passed full validation, has no pending pixel upload, and its 32 guest bytes are
-    // byte-identical to guestShadow, skip re-deriving/re-validating metadata and bind directly.
+    // Bind-only fast path (adapted from DriftDroid ef99dbe): when a texture object already passed
+    // full validation, has no pending pixel upload, and its 32 guest bytes (including palette TLUT
+    // id in word6) are byte-identical to guestShadow, skip re-deriving/re-validating metadata.
     if (TexObjSlot* slot = FindTexObjSlot(oa);
         slot != nullptr && slot->loadValidated && !slot->needsUpload && slot->hasGuestShadow &&
-        slot->host && slot->host->constructed && !IsPaletteTexFormat(slot->format)) {
+        slot->host && slot->host->constructed) {
         uint64_t shadow[4];
         if (ReadTexObjShadow(oa, shadow) && std::memcmp(shadow, slot->guestShadow, sizeof(shadow)) == 0) {
             BoundTexInfo newBound{};
@@ -581,7 +581,7 @@ extern "C" void GX__LoadTexObj_80170f2c(uint32_t oa, uint32_t tid) {
             cached.minLod != meta.minLod || cached.maxLod != meta.maxLod ||
             cached.lodBias != meta.lodBias || cached.biasClamp != meta.biasClamp ||
             cached.edgeLod != meta.edgeLod || cached.maxAniso != meta.maxAniso ||
-            cached.tlut != meta.tlut || cached.userData != meta.userData) {
+            (!isPalette && cached.tlut != meta.tlut) || cached.userData != meta.userData) {
             needsInit = true;
         }
     }
@@ -634,7 +634,9 @@ extern "C" void GX__LoadTexObj_80170f2c(uint32_t oa, uint32_t tid) {
             oldBound, newBound, needsInit, tlutChanged, textureDataUploaded);
 
         g_boundTexMaps[tid] = newBound;
-        GetTexObjMeta(oa) = meta;
+        if (needsInit || tlutChanged || textureDataUploaded || metaIt == g_TexObjMeta.end()) {
+            GetTexObjMeta(oa) = meta;
+        }
         if (TexObjSlot* validated = FindTexObjSlot(oa)) {
             validated->loadValidated = true;
         }
@@ -724,6 +726,10 @@ extern "C" void GX__InvalidateTexAll_80171110() {
     // Real GX invalidates its internal texture cache here. Aurora forwards the
     // invalidate to the renderer, which keeps unchanged source uploads hot but
     // revalidates reused guest buffers before serving cached texture handles.
+    {
+        std::lock_guard<std::mutex> guard(g_texObjMutex);
+        g_boundTexMaps.fill(BoundTexInfo{});
+    }
     GXInvalidateTexAll();
 }
 PPC_NATIVE_OVERRIDE_VOID(80171110, GX__InvalidateTexAll_80171110, (), ());

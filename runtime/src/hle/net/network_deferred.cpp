@@ -4,6 +4,7 @@
 #include "hle/net/network.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
+#include <kartpad/network/blocking_stream_wait.h>
 
 void OS_HLE_WakeupThreadNoReschedule(CpuContext* ctx, uint32_t waitQueue);
 void NandQueueIosCallback(uint32_t callbackPtr, int32_t result, uint32_t callbackArg);
@@ -123,6 +124,17 @@ struct DeferredConnectWork {
     std::optional<int32_t> initialResult;
 };
 
+struct DeferredReceiveWork {
+    DeferredNetworkRoute route{};
+    NetworkPollContract::Timeout timeout{};
+    uint32_t wiiFd = 0;
+    NativeSocket nativeFd = kInvalidSocket;
+    uint64_t socketGeneration = 0;
+    uint32_t flags = 0;
+    uint32_t dataAddress = 0;
+    uint32_t dataSize = 0;
+};
+
 using DeferredDnsPreparation =
     NetworkDeferredContract::Preparation<DeferredDnsWork>;
 using DeferredPollPreparation =
@@ -137,6 +149,7 @@ struct DeferredNetworkStore {
     // thread, so unlike DNS worker completions they need no cross-thread lock.
     std::vector<DeferredPollWork> pendingPolls;
     std::vector<DeferredConnectWork> pendingConnects;
+    std::vector<DeferredReceiveWork> pendingReceives;
     std::mutex resultMutex;
     std::unordered_map<uint64_t, int32_t> syncResults;
     std::mutex schedulerThreadMutex;
@@ -277,10 +290,26 @@ static DeferredDnsCompletion ResolveDeferredDns(DeferredDnsWork work) {
     return completion;
 }
 
+static std::atomic<uint32_t> g_activeDnsWorkers{0};
+constexpr uint32_t kMaxConcurrentDnsWorkers = 16;
+
 static bool LaunchDeferredDns(DeferredDnsWork work) {
+    uint32_t active = g_activeDnsWorkers.load(std::memory_order_relaxed);
+    while (true) {
+        if (active >= kMaxConcurrentDnsWorkers) {
+            NetFail("deferred DNS worker cap reached (%u active)", active);
+            return false;
+        }
+        if (g_activeDnsWorkers.compare_exchange_weak(active, active + 1, std::memory_order_acq_rel)) {
+            break;
+        }
+    }
     std::unique_ptr<std::thread> worker;
     try {
         worker = std::make_unique<std::thread>([work = std::move(work)]() mutable {
+            struct ActiveWorkerGuard {
+                ~ActiveWorkerGuard() { g_activeDnsWorkers.fetch_sub(1, std::memory_order_acq_rel); }
+            } activeGuard;
             NetworkDeferredContract::RunWorker(
                 std::move(work),
                 [](const DeferredDnsWork& copiedWork) {
@@ -307,6 +336,7 @@ static bool LaunchDeferredDns(DeferredDnsWork work) {
                 });
         });
     } catch (const std::exception&) {
+        g_activeDnsWorkers.fetch_sub(1, std::memory_order_acq_rel);
         return false;
     }
 
@@ -474,7 +504,7 @@ static DeferredDnsPreparation PrepareDeferredGetAddrInfo(
         return DeferredDnsPreparation::NotApplicable();
     }
     const uint64_t vectorCount = static_cast<uint64_t>(numIn) + numOut;
-    if (vectorCount == 0 || vectorCount > UINT32_MAX || !vectorPtr ||
+    if (vectorCount == 0 || vectorCount > kMaxIoVectors || !vectorPtr ||
         !Memory::Contains(vectorPtr, static_cast<size_t>(vectorCount) * 8u)) {
         return DeferredDnsPreparation::Error(-SO_EINVAL);
     }
@@ -794,6 +824,81 @@ static DeferredStartOutcome StartScalarDeferredIoctl(
                          initializeRoute, InstallDeferredDns);
 }
 
+static bool ReceiveIsReady(NativeSocket socket) {
+    pollfd descriptor{};
+    descriptor.fd = socket;
+    descriptor.events = POLLRDNORM;
+#ifdef _WIN32
+    const int ret = WSAPoll(&descriptor, 1, 0);
+#else
+    const int ret = poll(&descriptor, 1, 0);
+#endif
+    return ret < 0 ||
+           (ret > 0 && (descriptor.revents &
+                        (POLLRDNORM | POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0);
+}
+
+static std::optional<DeferredReceiveWork> PrepareDeferredReceive(
+    uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
+    const uint64_t vectorCount = static_cast<uint64_t>(numIn) + numOut;
+    if (numIn == 0 || numOut == 0 || vectorCount > kMaxIoVectors || !vectorPtr ||
+        !Memory::Contains(vectorPtr, static_cast<size_t>(vectorCount) * 8u)) {
+        return std::nullopt;
+    }
+    const std::vector<IoVector> vectors =
+        ReadVectors(vectorPtr, static_cast<uint32_t>(vectorCount));
+    const IoVector& control = vectors[0];
+    const IoVector& data = vectors[numIn];
+    if (!Memory::Contains(control.address, 8u) || !data.address || !data.size ||
+        data.size > static_cast<uint32_t>(INT32_MAX) ||
+        !Memory::Contains(data.address, data.size)) {
+        return std::nullopt;
+    }
+    if (numOut > 1 && vectors[numIn + 1].address && vectors[numIn + 1].size >= 8u) {
+        return std::nullopt;
+    }
+
+    const uint32_t wiiFd = Memory::Read32(control.address);
+    WiiSocket* socket = GetWiiSocket(wiiFd);
+    if (!socket || socket->type != SOCK_STREAM) {
+        return std::nullopt;
+    }
+    const uint32_t rawFlags = Memory::Read32(control.address + 4u);
+    const int waitMilliseconds = KartPad::Network::StreamReceiveWaitMilliseconds(
+        (rawFlags & 0x04u) != 0, socket->nonblocking);
+    if (waitMilliseconds <= 0 || ReceiveIsReady(socket->native)) {
+        return std::nullopt;
+    }
+
+    DeferredReceiveWork work{};
+    work.timeout = NetworkPollContract::Timeout::FromMilliseconds(waitMilliseconds);
+    work.wiiFd = wiiFd;
+    work.nativeFd = socket->native;
+    work.socketGeneration = socket->generation;
+    work.flags = rawFlags & 0x03u;
+    work.dataAddress = data.address;
+    work.dataSize = data.size;
+    return work;
+}
+
+template <typename InitializeRoute>
+static DeferredStartOutcome StartDeferredReceive(uint32_t numIn, uint32_t numOut,
+                                                 uint32_t vectorPtr,
+                                                 InitializeRoute initializeRoute) {
+    try {
+        std::optional<DeferredReceiveWork> work =
+            PrepareDeferredReceive(numIn, numOut, vectorPtr);
+        if (!work || !initializeRoute(work->route)) {
+            return DeferredStartOutcome::NotApplicable();
+        }
+        const uint64_t token = work->route.token;
+        GetDeferredNetworkStore().pendingReceives.push_back(std::move(*work));
+        return DeferredStartOutcome::Started(token);
+    } catch (...) {
+        return DeferredStartOutcome::NotApplicable();
+    }
+}
+
 NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlSync(
     uint32_t fd, uint32_t cmd, uint32_t inBuf, uint32_t inLen,
     uint32_t outBuf, uint32_t outLen, uint32_t waitQueue) {
@@ -810,6 +915,9 @@ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlSync(
 NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlvSync(
     uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut,
     uint32_t vectorPtr, uint32_t waitQueue) {
+    if (IsIpTopCommand(fd, cmd, IOCTLV_SO_RECVFROM)) {
+        return StartDeferredReceive(numIn, numOut, vectorPtr, SyncRoute(waitQueue));
+    }
     if (!IsIpTopCommand(fd, cmd, IOCTLV_SO_GETADDRINFO)) {
         return DeferredStartOutcome::NotApplicable();
     }
@@ -835,6 +943,10 @@ NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlAsync(
 NetworkDeferredContract::StartOutcome Network_HLE_StartIoctlvAsync(
     uint32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut,
     uint32_t vectorPtr, uint32_t callback, uint32_t callbackArg) {
+    if (IsIpTopCommand(fd, cmd, IOCTLV_SO_RECVFROM)) {
+        return StartDeferredReceive(numIn, numOut, vectorPtr,
+                                    AsyncRoute(callback, callbackArg));
+    }
     if (!IsIpTopCommand(fd, cmd, IOCTLV_SO_GETADDRINFO)) {
         return DeferredStartOutcome::NotApplicable();
     }
@@ -868,19 +980,30 @@ static bool DeferredNetworkWaiterIsValid(const DeferredNetworkRoute& route) {
         return false;
     }
 
+    constexpr uint16_t kThreadStateRunning = 2;
     constexpr uint16_t kThreadStateWaiting = 4;
     constexpr uint32_t kThreadStateOffset = 0x2C8u;
     constexpr uint32_t kThreadQueueOffset = 0x2DCu;
     constexpr uint32_t kThreadNextOffset = 0x2E0u;
     constexpr uint32_t kThreadPrevOffset = 0x2E4u;
     try {
-        return Memory::Read16(route.expectedThread + kThreadStateOffset) == kThreadStateWaiting &&
-               Memory::Read32(route.expectedThread + kThreadQueueOffset) == route.waitQueue &&
-               Memory::Read32(route.waitQueue) == route.expectedThread &&
-               Memory::Read32(route.waitQueue + 4u) == route.expectedThread &&
-               Memory::Read64(route.waitQueue + 8u) == route.token &&
-               Memory::Read32(route.expectedThread + kThreadNextOffset) == 0 &&
-               Memory::Read32(route.expectedThread + kThreadPrevOffset) == 0;
+        if (Memory::Read64(route.waitQueue + 8u) != route.token) {
+            return false;
+        }
+        const uint16_t state = Memory::Read16(route.expectedThread + kThreadStateOffset);
+        const uint32_t queue = Memory::Read32(route.expectedThread + kThreadQueueOffset);
+        const uint32_t head = Memory::Read32(route.waitQueue);
+        const uint32_t tail = Memory::Read32(route.waitQueue + 4u);
+        const bool parked =
+            state == kThreadStateWaiting && queue == route.waitQueue &&
+            head == route.expectedThread && tail == route.expectedThread &&
+            Memory::Read32(route.expectedThread + kThreadNextOffset) == 0 &&
+            Memory::Read32(route.expectedThread + kThreadPrevOffset) == 0;
+        const bool inlinePump =
+            state == kThreadStateRunning && queue == 0 && head == 0 && tail == 0 &&
+            Memory::Contains(0x800000e4u, 4u) &&
+            Memory::Read32(0x800000e4u) == route.expectedThread;
+        return parked || inlinePump;
     } catch (const Memory::AccessViolation&) {
         return false;
     }
@@ -891,6 +1014,17 @@ static void DeliverDeferredNetworkResult(CpuContext* cpu, DeferredNetworkStore& 
     if (route.kind == DeferredNetworkCompletionKind::SyncWaitQueue) {
         {
             std::lock_guard<std::mutex> lock(store.resultMutex);
+            if (store.syncResults.size() >= 256u) {
+                auto oldest = store.syncResults.begin();
+                for (auto it = oldest; it != store.syncResults.end(); ++it) {
+                    if (it->first < oldest->first) {
+                        oldest = it;
+                    }
+                }
+                if (oldest != store.syncResults.end()) {
+                    store.syncResults.erase(oldest);
+                }
+            }
             const auto [it, inserted] = store.syncResults.emplace(route.token, result);
             if (!inserted) {
                 RT_LOGF(RT_TAG_NET,
@@ -910,8 +1044,23 @@ static void DeliverDeferredNetworkResult(CpuContext* cpu, DeferredNetworkStore& 
 
 static std::optional<int32_t> ProbeDeferredPoll(
     DeferredPollWork& work, NetworkPollContract::Timeout::TimePoint now) {
-    const int nativeResult = NetworkPollContract::ProbeNow(
-        work.descriptors, NetworkHle::CopiedPollSocketIsStillValid);
+    std::vector<NetworkPollContract::CopiedDescriptor> active;
+    std::vector<size_t> activeMap;
+    active.reserve(work.descriptors.size());
+    activeMap.reserve(work.descriptors.size());
+    for (size_t i = 0; i < work.descriptors.size(); ++i) {
+        work.descriptors[i].revents = 0;
+        if (static_cast<int32_t>(work.descriptors[i].wiiFd) >= 0) {
+            active.push_back(work.descriptors[i]);
+            activeMap.push_back(i);
+        }
+    }
+    const int nativeResult = active.empty()
+        ? 0
+        : NetworkPollContract::ProbeNow(active, NetworkHle::CopiedPollSocketIsStillValid);
+    for (size_t i = 0; i < active.size(); ++i) {
+        work.descriptors[activeMap[i]].revents = active[i].revents;
+    }
     const int32_t result = nativeResult < 0 ? SocketResult(nativeResult, false) : nativeResult;
     if (work.timeout.ShouldRemainPending(nativeResult, now)) {
         return std::nullopt;
@@ -960,6 +1109,26 @@ static std::optional<int32_t> ProbeDeferredConnect(
     }
 
     return ClassifySettledConnect(work.nativeFd);
+}
+
+static int32_t CompleteDeferredReceive(const DeferredReceiveWork& work) {
+    if (!SocketIdentityIsCurrent(work.wiiFd, work.nativeFd, work.socketGeneration)) {
+        return -SO_ENOTCONN;
+    }
+    WiiSocket& socket = g_sockets[work.wiiFd];
+    char* data = reinterpret_cast<char*>(Memory::GetPointer(work.dataAddress, work.dataSize));
+    if (!data) {
+        return -SO_EINVAL;
+    }
+    const int ret = recvfrom(work.nativeFd, data, static_cast<int>(work.dataSize),
+                             static_cast<int>(work.flags), nullptr, nullptr);
+    const int nativeErr = ret < 0 ? NativeLastError() : 0;
+    const int32_t result = ret >= 0 ? SocketResult(ret) : SocketErrorResult(nativeErr);
+    if (ret < 0 && result != -SO_EAGAIN && result != socket.lastLoggedRecvError) {
+        socket.lastLoggedRecvError = result;
+        NetFail("recv failed fd=%u host=%d wii=%d", work.wiiFd, nativeErr, result);
+    }
+    return result;
 }
 
 bool Network_HLE_ProcessCompletions(CpuContext* cpu) {
@@ -1074,6 +1243,35 @@ bool Network_HLE_ProcessCompletions(CpuContext* cpu) {
                     static_cast<unsigned>(ntohs(work.peerAddress.sin_port)), result);
         }
         it = store.pendingConnects.erase(it);
+        DeliverDeferredNetworkResult(cpu, store, route, result);
+        handledAny = true;
+    }
+
+    for (auto it = store.pendingReceives.begin(); it != store.pendingReceives.end();) {
+        const DeferredReceiveWork& work = *it;
+        const DeferredNetworkRoute route = work.route;
+        if (route.kind == DeferredNetworkCompletionKind::SyncWaitQueue &&
+            !DeferredNetworkWaiterIsValid(route)) {
+            it = store.pendingReceives.erase(it);
+            continue;
+        }
+        const bool settled =
+            !SocketIdentityIsCurrent(work.wiiFd, work.nativeFd, work.socketGeneration) ||
+            ReceiveIsReady(work.nativeFd) || work.timeout.IsExpired(now);
+        if (!settled) {
+            ++it;
+            continue;
+        }
+
+        int32_t result = -SO_EINVAL;
+        try {
+            result = CompleteDeferredReceive(work);
+        } catch (const Memory::AccessViolation& error) {
+            const std::string_view reason = error.reason();
+            NetFail("SO_RECVFROM(wait) fd=%u result write faulted: %.*s -> wii=%d",
+                    work.wiiFd, static_cast<int>(reason.size()), reason.data(), -SO_EINVAL);
+        }
+        it = store.pendingReceives.erase(it);
         DeliverDeferredNetworkResult(cpu, store, route, result);
         handledAny = true;
     }

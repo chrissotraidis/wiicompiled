@@ -9,7 +9,7 @@
 #include "runtime_config.h"
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
-#if TARGET_OS_IOS
+#if TARGET_OS_IOS || TARGET_OS_TV
 #include "aurora_events.h"
 #include "kartpad_mobile_runtime_host.h"
 #include <dolphin/gx/GXAurora.h>
@@ -19,6 +19,7 @@
 #include "wii_remote_input.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_keyboard.h>
@@ -160,6 +161,7 @@ constexpr std::array<const char*, PAD_BUTTON_COUNT> kWiimoteNunchukPreset = {
     "back",          // Z: Minus
     "unmapped",      // L: Nunchuk Z arrives on the left-trigger axis
     "south",         // R: Wii Remote B / drift
+    "dpad_up", "dpad_down", "dpad_left", "dpad_right",
 };
 
 // PlayStation layout: bumpers drive the GC triggers, Z moves to Create/Share.
@@ -892,6 +894,9 @@ void DrawControllerSettings() {
     if (ImGui::Button("Wii Remote + Nunchuk (Experimental)")) {
         const uint32_t port = static_cast<uint32_t>(g_controllerPort);
         for (size_t i = 0; i < kControllerButtons.size(); ++i) {
+            if (kWiimoteNunchukPreset[i] == nullptr) {
+                continue;
+            }
             if (const NativeButtonItem* native = FindNativeButton(kWiimoteNunchukPreset[i])) {
                 PADSetButtonMapping(port,
                     PADButtonMapping{native->nativeButton, kControllerButtons[i].padButton});
@@ -1444,7 +1449,7 @@ void SetShowFpsForHost(bool show) noexcept {
 }
 
 void RefreshHostSettings() noexcept {
-#if defined(__APPLE__) && TARGET_OS_IOS
+#if defined(__APPLE__) && (TARGET_OS_IOS || TARGET_OS_TV)
     KartPadMobileRuntimeSettings settings{};
     if (KartPadMobileReadRuntimeSettings(&settings)) {
         g_showFps = settings.showFps != 0;
@@ -1487,9 +1492,11 @@ void InitializeRuntimeSettings() noexcept {
     MusicAttenuation::SetVoicesVolume(static_cast<float>(g_voicesVolumePercent) / 100.0f);
     MusicAttenuation::SetEnabled(g_attenuateMusicWhenMediaPlays);
     RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+#if !(defined(__APPLE__) && (TARGET_OS_IOS || TARGET_OS_TV)) && !defined(__ANDROID__)
     const uint32_t targetFps = kFrameInterpolationTargetFps[static_cast<size_t>(g_frameInterpolationMode)];
     LimitResolutionForFrameRate();
     aurora_set_frame_interpolation_fps(targetFps);
+#endif
     aurora_set_display_mode(static_cast<AuroraDisplayMode>(g_displayMode));
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     aurora_set_disable_copy_filter(g_disableCopyFilter);
@@ -1564,10 +1571,18 @@ void ReleaseControllers() noexcept {
     if (queued) SDL_Delay(120);
 }
 
+bool FrameReadyForOverlay() noexcept {
+    aurora_wait_for_frame_worker();
+    const ImGuiContext* context = ImGui::GetCurrentContext();
+    return context != nullptr && context->WithinFrameScope;
+}
+
 void Draw() noexcept {
     // Wait for the frame worker's DONE phase before RefreshHostSettings() so live
     // aspect/viewport updates and ImGui commands never race the async frame worker.
-    aurora_wait_for_frame_worker();
+    if (!FrameReadyForOverlay()) {
+        return;
+    }
     RefreshHostSettings();
     // Also drive the Wii Remote rescan from here: PADRead runs it too, but this
     // runs once per presented frame whatever the game is doing (e.g. sitting in

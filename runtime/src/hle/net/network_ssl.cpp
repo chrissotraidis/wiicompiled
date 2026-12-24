@@ -5,6 +5,8 @@
 #include <kartpad/network/apple_secure_transport.h>
 #endif
 
+#include <limits>
+
 namespace NetworkHle {
 
 enum SslError {
@@ -71,12 +73,21 @@ static std::array<SslSession, kMaxSslSessions> g_sslSessions;
 // Logging wrapper around the platform handshake implementation; see below.
 static int32_t SslHandshake(SslSession& ssl);
 
+static bool HasWfcDomainSuffix(const std::string& lowered) {
+    auto endsWith = [&](std::string_view suffix) {
+        return lowered.size() >= suffix.size() &&
+               lowered.compare(lowered.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    return endsWith(".nintendowifi.net") || endsWith(".rwfc.net");
+}
+
 static bool IsRetroNasSslHost(std::string_view hostname) {
     if (!RetroRewindProfileActive()) {
         return false;
     }
     const std::string lowered = Lower(hostname);
-    return StartsWith(lowered, "nas.") || StartsWith(lowered, "naswii.");
+    return HasWfcDomainSuffix(lowered) &&
+           (StartsWith(lowered, "nas.") || StartsWith(lowered, "naswii."));
 }
 
 static bool IsRetroPlaintextSslHost(std::string_view hostname) {
@@ -91,6 +102,9 @@ static bool IsRetroPlaintextSslHost(std::string_view hostname) {
     }
 
     const std::string lowered = Lower(hostname);
+    if (!HasWfcDomainSuffix(lowered)) {
+        return false;
+    }
     return StartsWith(lowered, "sake.gs.") ||
            lowered.find(".sake.gs.") != std::string::npos ||
            StartsWith(lowered, "gamestats.gs.") ||
@@ -162,6 +176,11 @@ static NasSslWriteAction AccumulateNasRequest(std::vector<uint8_t>& buffer, cons
         return NasSslWriteAction::Ready;
     }
 
+    if (*contentLength > std::numeric_limits<size_t>::max() - (headerEnd + 4)) {
+        patched.swap(buffer);
+        buffer.clear();
+        return NasSslWriteAction::Ready;
+    }
     const size_t requestSize = headerEnd + 4 + *contentLength;
     if (accumulated.size() < requestSize) {
         return NasSslWriteAction::Buffered;
@@ -382,6 +401,10 @@ static int32_t SslHandshakeImpl(SslSession& ssl) {
         }
 
         if (status == SEC_E_INCOMPLETE_MESSAGE) {
+            constexpr size_t kMaxTlsRecordBuffer = 256u * 1024u;
+            if (incoming.size() >= kMaxTlsRecordBuffer) {
+                return SSL_ERR_FAILED;
+            }
             const int ret = RecvBlocking(ssl.native, incoming);
             if (ret == 0) {
                 return SSL_ERR_ZERO;
@@ -485,7 +508,13 @@ static int32_t SslRead(SslSession& ssl, uint8_t* out, uint32_t size) {
         return ret;
     }
 
+    constexpr int kMaxEmptyTlsRecords = 32;
+    constexpr size_t kMaxTlsRecordBuffer = 256u * 1024u;
+    int emptyRecords = 0;
     while (ssl.decrypted.empty()) {
+        if (++emptyRecords > kMaxEmptyTlsRecords) {
+            return SSL_ERR_FAILED;
+        }
         std::vector<uint8_t> encrypted = std::move(ssl.encryptedExtra);
         ssl.encryptedExtra.clear();
         if (encrypted.empty()) {
@@ -514,11 +543,15 @@ static int32_t SslRead(SslSession& ssl, uint8_t* out, uint32_t size) {
 
             const SECURITY_STATUS status = DecryptMessage(&ssl.context, &desc, 0, nullptr);
             if (status == SEC_E_INCOMPLETE_MESSAGE) {
+                if (encrypted.size() >= kMaxTlsRecordBuffer) {
+                    return SSL_ERR_FAILED;
+                }
                 const int ret = RecvBlocking(ssl.native, encrypted);
                 if (ret == 0) {
                     return SSL_ERR_ZERO;
                 }
                 if (ret < 0) {
+                    ssl.encryptedExtra = std::move(encrypted);
                     return SSL_ERR_RAGAIN;
                 }
                 continue;
@@ -594,6 +627,9 @@ static int32_t EnsureAppleSslContext(SslSession& ssl) {
     if (ssl.context != nullptr) {
         return SSL_OK;
     }
+    if (ssl.hostname.empty()) {
+        return SSL_ERR_VCOMMONNAME;
+    }
     ssl.context = SSLCreateContext(kCFAllocatorDefault, kSSLClientSide,
                                    kSSLStreamType);
     if (ssl.context == nullptr) {
@@ -605,7 +641,10 @@ static int32_t EnsureAppleSslContext(SslSession& ssl) {
     if (status == noErr) {
         status = SSLSetConnection(ssl.context, &ssl.native);
     }
-    if (status == noErr && !ssl.hostname.empty()) {
+    if (status == noErr) {
+        status = SSLSetProtocolVersionMin(ssl.context, kTLSProtocol12);
+    }
+    if (status == noErr) {
         status = SSLSetPeerDomainName(ssl.context, ssl.hostname.data(),
                                       ssl.hostname.size());
     }
@@ -847,6 +886,39 @@ int32_t HandleSslIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const std
         int32_t result = SslWrite(writeSession, writeData, writeSize);
         if (patchedSslWrite && result == static_cast<int32_t>(writeSize)) {
             result = static_cast<int32_t>(out[1].size);
+        } else if (patchedSslWrite) {
+            if (result == SSL_ERR_WAGAIN) {
+                if (patched.size() > out[1].size) {
+                    writeSession.nasWriteBuffer.assign(patched.begin(), patched.end() - out[1].size);
+                }
+            } else if (result > 0 && static_cast<uint32_t>(result) < writeSize) {
+                uint32_t sentTotal = static_cast<uint32_t>(result);
+                int waitAttempts = 0;
+                while (sentTotal < writeSize) {
+                    const int32_t more = SslWrite(writeSession, writeData + sentTotal, writeSize - sentTotal);
+                    if (more > 0) {
+                        sentTotal += static_cast<uint32_t>(more);
+                    } else if (more == SSL_ERR_WAGAIN && waitAttempts < 10) {
+                        ++waitAttempts;
+                        pollfd pfd{};
+                        pfd.fd = writeSession.native;
+                        pfd.events = POLLOUT;
+#ifdef _WIN32
+                        (void)WSAPoll(&pfd, 1, 200);
+#else
+                        (void)poll(&pfd, 1, 200);
+#endif
+                    } else {
+                        result = (more < 0 && more != SSL_ERR_WAGAIN) ? more : SSL_ERR_SYSCALL;
+                        break;
+                    }
+                }
+                if (sentTotal == writeSize) {
+                    result = static_cast<int32_t>(out[1].size);
+                } else if (result >= 0) {
+                    result = SSL_ERR_SYSCALL;
+                }
+            }
         }
         // SSL_ERR_WAGAIN is a retry, not a failure; the SDK re-issues the write,
         // so only a change of error is reported.

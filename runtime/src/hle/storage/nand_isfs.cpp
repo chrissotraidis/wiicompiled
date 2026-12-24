@@ -7,6 +7,9 @@
 #include "discord_presence.h"
 #include "runtime_log.h"
 
+#include <limits>
+#include <thread>
+
 extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx);
 
 // ============================================================================
@@ -34,12 +37,34 @@ static int32_t AllocateShaFd() {
     return fd;
 }
 
-static ShaHandle* GetShaHandle(int32_t fd) {
+static ShaHandle* GetShaHandleLocked(int32_t fd) {
     auto it = g_shaHandles.find(fd);
     if (it == g_shaHandles.end()) {
         return nullptr;
     }
     return &it->second;
+}
+
+static bool IsShaFd(int32_t fd) {
+    std::lock_guard<std::mutex> lock(g_shaMutex);
+    return g_shaHandles.find(fd) != g_shaHandles.end();
+}
+
+static bool IsProtectedNandRootPath(const std::filesystem::path& hostPath) {
+    if (hostPath.empty()) {
+        return true;
+    }
+    const std::filesystem::path& root = GetNandBasePath();
+    if (hostPath.lexically_normal() == root.lexically_normal()) {
+        return true;
+    }
+    if (PathExists(hostPath)) {
+        std::error_code ec;
+        if (std::filesystem::equivalent(hostPath, root, ec) && !ec) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void CloseShaFd(int32_t fd) {
@@ -126,6 +151,18 @@ static bool IsValidGuestRange(uint32_t address, uint32_t size) {
     return size == 0 || (address != 0 && Memory::Contains(address, size));
 }
 
+static bool ValidateIosVectorTable(uint32_t vectorPtr, uint32_t numIn, uint32_t numOut, bool allowNullWhenEmpty) {
+    constexpr uint64_t kMaxIosVectors = 32u;
+    const uint64_t count = static_cast<uint64_t>(numIn) + static_cast<uint64_t>(numOut);
+    if (count > kMaxIosVectors) {
+        return false;
+    }
+    if (count == 0) {
+        return allowNullWhenEmpty || vectorPtr != 0;
+    }
+    return vectorPtr != 0 && Memory::Contains(vectorPtr, static_cast<size_t>(count * 8u));
+}
+
 using DolphinClock = std::chrono::steady_clock;
 // Dolphin starts this clock when the emulation device is constructed, not on its first ioctl.
 static const DolphinClock::time_point g_dolphinElapsedStart = DolphinClock::now();
@@ -136,7 +173,7 @@ static uint32_t DolphinElapsedMilliseconds() {
 }
 
 static int32_t HandleDolphinIoctlv(uint32_t cmd, uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
-    if (vectorPtr != 0 && !Memory::Contains(vectorPtr, static_cast<size_t>(numIn + numOut) * 8u)) {
+    if (!ValidateIosVectorTable(vectorPtr, numIn, numOut, /*allowNullWhenEmpty=*/true)) {
         return ISFS_EINVAL;
     }
 
@@ -308,7 +345,7 @@ static bool WriteShaOutputs(const ShaHandle& handle, const IosVector& context, c
 }
 
 static int32_t HandleShaIoctlv(int32_t fd, uint32_t cmd, uint32_t numIn, uint32_t numOut, uint32_t vectorPtr) {
-    if (!vectorPtr || !Memory::Contains(vectorPtr, static_cast<size_t>(numIn + numOut) * 8u)) {
+    if (!ValidateIosVectorTable(vectorPtr, numIn, numOut, /*allowNullWhenEmpty=*/false)) {
         return ISFS_EINVAL;
     }
     if (numIn != 1 || numOut != 2) {
@@ -317,7 +354,8 @@ static int32_t HandleShaIoctlv(int32_t fd, uint32_t cmd, uint32_t numIn, uint32_
         return ISFS_EINVAL;
     }
 
-    ShaHandle* handle = GetShaHandle(fd);
+    std::lock_guard<std::mutex> shaLock(g_shaMutex);
+    ShaHandle* handle = GetShaHandleLocked(fd);
     if (!handle) {
         return ISFS_EINVAL;
     }
@@ -391,6 +429,10 @@ extern "C" int32_t NAND_IOS_Open_HLE(uint32_t pathPtr, uint32_t mode) {
     
     // It's a NAND file path
     const std::filesystem::path hostPath = TranslateNandPath(path);
+    if (IsProtectedNandRootPath(hostPath) || IsDirectory(hostPath)) {
+        LogNandError("IOS_Open", "invalid target path '%s'", HostPathText(hostPath).c_str());
+        return ISFS_EINVAL;
+    }
 
     if (const auto result = NandCheckSystemSaveRead("IOS_Open", hostPath, mode, true))
         return *result;
@@ -445,7 +487,7 @@ extern "C" int32_t NAND_IOS_Close_HLE(uint32_t fd) {
     if (fd == DOLPHIN_DEV_FD) {
         return ISFS_OK;
     }
-    if (GetShaHandle(static_cast<int32_t>(fd))) {
+    if (IsShaFd(static_cast<int32_t>(fd))) {
         CloseShaFd(static_cast<int32_t>(fd));
         return ISFS_OK;
     }
@@ -453,10 +495,12 @@ extern "C" int32_t NAND_IOS_Close_HLE(uint32_t fd) {
         return Network_HLE_Close(fd);
     }
     
-    auto* handle = GetHandle(fd);
-    if (!handle) {
-        LogNandError("IOS_Close", "invalid fd=%d", fd);
-        return ISFS_EINVAL;
+    {
+        std::lock_guard<std::mutex> lock(g_fdMutex);
+        if (g_fileHandles.find(static_cast<int32_t>(fd)) == g_fileHandles.end()) {
+            LogNandError("IOS_Close", "invalid fd=%d", fd);
+            return ISFS_EINVAL;
+        }
     }
     
     CloseFd(fd);
@@ -465,23 +509,37 @@ extern "C" int32_t NAND_IOS_Close_HLE(uint32_t fd) {
 PPC_NATIVE_OVERRIDE(80193AD8, NAND_IOS_Close_HLE, int32_t, (uint32_t fd), (fd));
 
 extern "C" int32_t NAND_IOS_Read_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t length) {
-    auto* handle = GetHandle(fd);
-    if (!handle || !handle->file) {
+    if (length > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        return ISFS_EINVAL;
+    }
+
+    std::lock_guard<std::mutex> lock(g_fdMutex);
+    auto it = g_fileHandles.find(static_cast<int32_t>(fd));
+    if (it == g_fileHandles.end() || !it->second.file) {
         LogNandError("IOS_Read", "invalid fd=%d", fd);
         return ISFS_EINVAL;
     }
+    auto* handle = &it->second;
     
     if (!bufferPtr || length == 0) {
         return 0;
     }
+    if (!Memory::Contains(bufferPtr, length)) {
+        LogNandError("IOS_Read", "out-of-bounds buffer ptr 0x%08X len=%u", bufferPtr, length);
+        return ISFS_EINVAL;
+    }
     
-    uint8_t* buffer = (uint8_t*)Memory::GetPointer(bufferPtr);
+    uint8_t* buffer = (uint8_t*)Memory::GetPointer(bufferPtr, length);
     if (!buffer) {
         LogNandError("IOS_Read", "invalid buffer ptr 0x%08X", bufferPtr);
         return ISFS_EINVAL;
     }
     
+    std::clearerr(handle->file);
     size_t bytesRead = std::fread(buffer, 1, length, handle->file);
+    if (bytesRead == 0 && std::ferror(handle->file)) {
+        return ISFS_EIO;
+    }
     handle->position += static_cast<uint32_t>(bytesRead);
     
     return static_cast<int32_t>(bytesRead);
@@ -489,24 +547,41 @@ extern "C" int32_t NAND_IOS_Read_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t l
 PPC_NATIVE_OVERRIDE(80193C80, NAND_IOS_Read_HLE, int32_t, (uint32_t fd, uint32_t bufferPtr, uint32_t length), (fd, bufferPtr, length));
 
 extern "C" int32_t NAND_IOS_Write_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t length) {
-    auto* handle = GetHandle(fd);
-    if (!handle || !handle->file) {
+    if (length > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        return ISFS_EINVAL;
+    }
+
+    std::lock_guard<std::mutex> lock(g_fdMutex);
+    auto it = g_fileHandles.find(static_cast<int32_t>(fd));
+    if (it == g_fileHandles.end() || !it->second.file) {
         LogNandError("IOS_Write", "invalid fd=%d", fd);
         return ISFS_EINVAL;
+    }
+    auto* handle = &it->second;
+    if (handle->mode < 2) {
+        return ISFS_EACCESS;
     }
     
     if (!bufferPtr || length == 0) {
         return 0;
     }
+    if (!Memory::Contains(bufferPtr, length)) {
+        LogNandError("IOS_Write", "out-of-bounds buffer ptr 0x%08X len=%u", bufferPtr, length);
+        return ISFS_EINVAL;
+    }
     
-    const uint8_t* buffer = (const uint8_t*)Memory::GetPointer(bufferPtr);
+    const uint8_t* buffer = (const uint8_t*)Memory::GetPointer(bufferPtr, length);
     if (!buffer) {
         LogNandError("IOS_Write", "invalid buffer ptr 0x%08X", bufferPtr);
         return ISFS_EINVAL;
     }
     
+    std::clearerr(handle->file);
     size_t bytesWritten = std::fwrite(buffer, 1, length, handle->file);
-    std::fflush(handle->file);
+    const bool flushFailed = (std::fflush(handle->file) != 0);
+    if (std::ferror(handle->file) || flushFailed) {
+        return ISFS_EIO;
+    }
     handle->position += static_cast<uint32_t>(bytesWritten);
     
     return static_cast<int32_t>(bytesWritten);
@@ -514,18 +589,24 @@ extern "C" int32_t NAND_IOS_Write_HLE(uint32_t fd, uint32_t bufferPtr, uint32_t 
 PPC_NATIVE_OVERRIDE(80193E88, NAND_IOS_Write_HLE, int32_t, (uint32_t fd, uint32_t bufferPtr, uint32_t length), (fd, bufferPtr, length));
 
 extern "C" int32_t NAND_IOS_Seek_HLE(uint32_t fd, int32_t offset, int32_t whence) {
-    auto* handle = GetHandle(fd);
-    if (!handle || !handle->file) {
+    std::lock_guard<std::mutex> lock(g_fdMutex);
+    auto it = g_fileHandles.find(static_cast<int32_t>(fd));
+    if (it == g_fileHandles.end() || !it->second.file) {
         LogNandError("IOS_Seek", "invalid fd=%d", fd);
         return ISFS_EINVAL;
     }
+    auto* handle = &it->second;
     
     if (std::fseek(handle->file, offset, NandSeekOrigin(whence)) != 0) {
         LogNandError("IOS_Seek", "fd=%d offset=%d whence=%d FAILED", fd, offset, whence);
         return ISFS_EIO;
     }
     
-    handle->position = static_cast<uint32_t>(std::ftell(handle->file));
+    const long pos = std::ftell(handle->file);
+    if (pos < 0 || pos > std::numeric_limits<int32_t>::max()) {
+        return ISFS_EIO;
+    }
+    handle->position = static_cast<uint32_t>(pos);
     return static_cast<int32_t>(handle->position);
 }
 PPC_NATIVE_OVERRIDE(80194070, NAND_IOS_Seek_HLE, int32_t, (uint32_t fd, int32_t offset, int32_t whence), (fd, offset, whence));
@@ -562,7 +643,7 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
         return Network_HLE_Ioctl(fd, cmd, inBufPtr, inLen, outBufPtr, outLen);
     }
 
-    if (GetShaHandle(static_cast<int32_t>(fd))) {
+    if (IsShaFd(static_cast<int32_t>(fd))) {
         LogNandWarning("IOS_Ioctl", "/dev/sha does not support scalar ioctl cmd=%u", cmd);
         return ISFS_EINVAL;
     }
@@ -576,11 +657,14 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
         switch (cmd) {
             case ISFS_IOCTL_CREATEDIR: {
                 // Input buffer: path + attributes
-                if (!inBufPtr || inLen < 0x4c) {
+                if (!inBufPtr || inLen < 0x4c || !Memory::Contains(inBufPtr, 0x4c)) {
                     return ISFS_EINVAL;
                 }
-                const char* path = (const char*)Memory::GetPointer(inBufPtr + 6);
-                const std::filesystem::path hostPath = TranslateNandPath(path);
+                const std::string path = ReadGuestCString(inBufPtr + 6, 64);
+                const std::filesystem::path hostPath = TranslateNandPath(path.c_str());
+                if (hostPath.empty()) {
+                    return ISFS_EINVAL;
+                }
                 
                 if (CreateDirectoryPath(hostPath)) {
                     return ISFS_OK;
@@ -589,11 +673,14 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
             }
             
             case ISFS_IOCTL_DELETE: {
-                if (!inBufPtr || inLen < 0x40) {
+                if (!inBufPtr || inLen < 0x40 || !Memory::Contains(inBufPtr, 0x40)) {
                     return ISFS_EINVAL;
                 }
-                const char* path = (const char*)Memory::GetPointer(inBufPtr);
-                const std::filesystem::path hostPath = TranslateNandPath(path);
+                const std::string path = ReadGuestCString(inBufPtr, 64);
+                const std::filesystem::path hostPath = TranslateNandPath(path.c_str());
+                if (IsProtectedNandRootPath(hostPath)) {
+                    return ISFS_EINVAL;
+                }
                 
                 // fs::remove refuses a non-empty directory, matching rmdir.
                 if (NandRemove(hostPath)) {
@@ -603,40 +690,48 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
             }
             
             case ISFS_IOCTL_GETATTR: {
-                if (!inBufPtr || !outBufPtr) {
+                if (!inBufPtr || !outBufPtr || inLen < 0x40 || !Memory::Contains(inBufPtr, 0x40)) {
                     return ISFS_EINVAL;
                 }
-                const char* path = (const char*)Memory::GetPointer(inBufPtr);
-                const std::filesystem::path hostPath = TranslateNandPath(path);
+                const std::string path = ReadGuestCString(inBufPtr, 64);
+                const std::filesystem::path hostPath = TranslateNandPath(path.c_str());
+                if (hostPath.empty()) {
+                    return ISFS_EINVAL;
+                }
                 
                 if (!PathExists(hostPath)) {
                     return ISFS_ENOENT;
                 }
                 
-                // Return fake attributes (owner UID, group ID, permissions)
-                // Format: u32 ownerID, u16 groupID, u8 ownerPerm, u8 groupPerm, u8 otherPerm, u8 attrs
-                uint8_t* outBuf = (uint8_t*)Memory::GetPointer(outBufPtr);
-                if (outBuf && outLen >= 0x4c) {
-                    std::memset(outBuf, 0, outLen);
-                    // Owner UID = 0
-                    Memory::Write32(outBufPtr, 0);
-                    // Group ID = 0
-                    Memory::Write16(outBufPtr + 4, 0);
-                    // Permissions: 3 = read/write for all
-                    Memory::Write8(outBufPtr + 0x49, 3); // owner perm
-                    Memory::Write8(outBufPtr + 0x46, 3); // group perm
-                    Memory::Write8(outBufPtr + 0x47, 3); // other perm
-                    Memory::Write8(outBufPtr + 0x48, IsDirectory(hostPath) ? 2 : 1); // attrs (2=dir, 1=file)
+                // Format: u32 ownerID (+0x00), u16 groupID (+0x04), char path[64] (+0x06),
+                // u8 ownerPerm (+0x46), u8 groupPerm (+0x47), u8 otherPerm (+0x48), u8 attrs (+0x49)
+                if (outLen >= 0x4c && Memory::Contains(outBufPtr, outLen)) {
+                    uint8_t* outBuf = (uint8_t*)Memory::GetPointer(outBufPtr, outLen);
+                    if (outBuf) {
+                        std::memset(outBuf, 0, outLen);
+                        Memory::Write32(outBufPtr, 0);
+                        Memory::Write16(outBufPtr + 4, 0);
+                        Memory::Write8(outBufPtr + 0x46, 3); // owner perm
+                        Memory::Write8(outBufPtr + 0x47, 3); // group perm
+                        Memory::Write8(outBufPtr + 0x48, 3); // other perm
+                        Memory::Write8(outBufPtr + 0x49, IsDirectory(hostPath) ? 2 : 1); // attrs (2=dir, 1=file)
+                    }
                 }
                 return ISFS_OK;
             }
             
             case ISFS_IOCTL_CREATEFILE: {
-                if (!inBufPtr || inLen < 0x4c) {
+                if (!inBufPtr || inLen < 0x4c || !Memory::Contains(inBufPtr, 0x4c)) {
                     return ISFS_EINVAL;
                 }
-                const char* path = (const char*)Memory::GetPointer(inBufPtr + 6);
-                const std::filesystem::path hostPath = TranslateNandPath(path);
+                const std::string path = ReadGuestCString(inBufPtr + 6, 64);
+                const std::filesystem::path hostPath = TranslateNandPath(path.c_str());
+                if (IsProtectedNandRootPath(hostPath)) {
+                    return ISFS_EINVAL;
+                }
+                if (PathExists(hostPath)) {
+                    return ISFS_EEXIST;
+                }
                 CreateParentDirectories(hostPath);
 
                 // Create empty file
@@ -655,13 +750,16 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
             }
             
             case ISFS_IOCTL_RENAME: {
-                if (!inBufPtr || inLen < 0x80) {
+                if (!inBufPtr || inLen < 0x80 || !Memory::Contains(inBufPtr, 0x80)) {
                     return ISFS_EINVAL;
                 }
-                const char* srcPath = (const char*)Memory::GetPointer(inBufPtr);
-                const char* dstPath = (const char*)Memory::GetPointer(inBufPtr + 0x40);
-                const std::filesystem::path srcHost = TranslateNandPath(srcPath);
-                const std::filesystem::path dstHost = TranslateNandPath(dstPath);
+                const std::string srcPath = ReadGuestCString(inBufPtr, 64);
+                const std::string dstPath = ReadGuestCString(inBufPtr + 0x40, 64);
+                const std::filesystem::path srcHost = TranslateNandPath(srcPath.c_str());
+                const std::filesystem::path dstHost = TranslateNandPath(dstPath.c_str());
+                if (IsProtectedNandRootPath(srcHost) || IsProtectedNandRootPath(dstHost)) {
+                    return ISFS_EINVAL;
+                }
                 
                 if (NandRename(srcHost, dstHost)) {
                     return ISFS_OK;
@@ -671,7 +769,7 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
             
             case ISFS_IOCTL_GETSTATS: {
                 // Return filesystem stats (fake values)
-                if (outBufPtr && outLen >= 0x1c) {
+                if (outBufPtr && outLen >= 0x1c && Memory::Contains(outBufPtr, 0x1c)) {
                     Memory::Write32(outBufPtr + 0x00, 0x200000);  // Total blocks
                     Memory::Write32(outBufPtr + 0x04, 0x100000);  // Free blocks
                     Memory::Write32(outBufPtr + 0x08, 0);         // Used blocks
@@ -690,7 +788,7 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
             
             case ISFS_IOCTL_GETUSAGE: {
                 // Return usage info (fake values)
-                if (outBufPtr && outLen >= 8) {
+                if (outBufPtr && outLen >= 8 && Memory::Contains(outBufPtr, 8)) {
                     Memory::Write32(outBufPtr + 0, 100);   // Files
                     Memory::Write32(outBufPtr + 4, 10000); // Blocks used
                 }
@@ -700,7 +798,7 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
             case ISFS_IOCTL_READDIR: {
                 // Read directory listing
                 // This is complex - return empty for now
-                if (outBufPtr && outLen >= 4) {
+                if (outBufPtr && outLen >= 4 && Memory::Contains(outBufPtr, 4)) {
                     Memory::Write32(outBufPtr, 0); // 0 entries
                 }
                 return ISFS_OK;
@@ -713,15 +811,16 @@ extern "C" int32_t NAND_IOS_Ioctl_HLE(
     }
     
     // Handle file-specific commands
-    auto* handle = GetHandle(fd);
-    if (handle && handle->file) {
+    std::lock_guard<std::mutex> lock(g_fdMutex);
+    auto it = g_fileHandles.find(static_cast<int32_t>(fd));
+    if (it != g_fileHandles.end() && it->second.file) {
         if (cmd == ISFS_IOCTL_GETFILESTATS) {
             // Get file stats
-            if (!outBufPtr || outLen < 8) {
+            if (!outBufPtr || outLen < 8 || !Memory::Contains(outBufPtr, 8)) {
                 return ISFS_EINVAL;
             }
             
-            const NandFileExtent extent = NandProbeFileExtent(handle->file);
+            const NandFileExtent extent = NandProbeFileExtent(it->second.file);
             Memory::Write32(outBufPtr, static_cast<uint32_t>(extent.size));
             Memory::Write32(outBufPtr + 4, static_cast<uint32_t>(extent.position));
             
@@ -765,12 +864,26 @@ static IosWaitFrame InitializeIosWaitQueueFrame(CpuContext* ctx) {
     return frame;
 }
 
-static void FinishDeferredIosWait(CpuContext* ctx, uint32_t oldStack, uint64_t token) {
+static void FinishDeferredIosWait(CpuContext* ctx, uint32_t oldStack, uint32_t waitQueue, uint64_t token) {
     int32_t result = -101;
-    if (!Network_HLE_TakeSyncResult(token, &result)) {
+    bool taken = Network_HLE_TakeSyncResult(token, &result);
+    if (!taken) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!taken && std::chrono::steady_clock::now() < deadline) {
+            Network_HLE_ProcessCompletions(ctx);
+            taken = Network_HLE_TakeSyncResult(token, &result);
+            if (!taken) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+    if (!taken) {
         RT_LOGF(RT_TAG_NAND,
                      "deferred network waiter resumed without result token=%llu\n",
                      static_cast<unsigned long long>(token));
+    }
+    if (waitQueue != 0 && Memory::Contains(waitQueue + 8u, 8u)) {
+        Memory::Write64(waitQueue + 8u, 0);
     }
     ctx->gpr[1] = oldStack;
     ctx->gpr[3] = static_cast<uint32_t>(result);
@@ -787,7 +900,7 @@ static bool TryDeferredNetworkIosSync(CpuContext* ctx, StartSync&& startSync) {
         ctx->gpr[1] = frame.newStack;
         ctx->gpr[3] = frame.waitQueue;
         OSSleepThread_HLE_801aa9b8(ctx);
-        FinishDeferredIosWait(ctx, frame.oldStack, deferred.token);
+        FinishDeferredIosWait(ctx, frame.oldStack, frame.waitQueue, deferred.token);
         return true;
     }
     if (deferred.disposition == NetworkDeferredContract::StartDisposition::ImmediateResult) {
@@ -1029,7 +1142,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
         return Network_HLE_Ioctlv(fd, cmd, numIn, numOut, vectorPtr);
     }
 
-    if (GetShaHandle(static_cast<int32_t>(fd))) {
+    if (IsShaFd(static_cast<int32_t>(fd))) {
         return HandleShaIoctlv(static_cast<int32_t>(fd), cmd, numIn, numOut, vectorPtr);
     }
 
@@ -1038,7 +1151,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
     }
 
     if (fd == ISFS_DEV_FD) {
-        if (!vectorPtr || !Memory::Contains(vectorPtr, static_cast<size_t>(numIn + numOut) * 8u)) {
+        if (!ValidateIosVectorTable(vectorPtr, numIn, numOut, /*allowNullWhenEmpty=*/false)) {
             return ISFS_EINVAL;
         }
         if (cmd == ISFS_IOCTL_READDIR) {
@@ -1048,7 +1161,7 @@ extern "C" int32_t NAND_IOS_Ioctlv_HLE(
     }
 
     if (fd == ES_DEV_FD) {
-        if (!vectorPtr || !Memory::Contains(vectorPtr, static_cast<size_t>(numIn + numOut) * 8u)) {
+        if (!ValidateIosVectorTable(vectorPtr, numIn, numOut, /*allowNullWhenEmpty=*/false)) {
             return ISFS_EINVAL;
         }
 

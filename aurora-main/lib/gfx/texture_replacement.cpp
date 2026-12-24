@@ -21,6 +21,10 @@
 #include <optional>
 #include <string_view>
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 #include "png_io.hpp"
 #include "../fs_helper.hpp"
 
@@ -77,7 +81,14 @@ std::list<RuntimeTextureKey> s_replacementLru;
 std::filesystem::path s_replacementRoot;
 std::filesystem::path s_dumpRoot;
 uint64_t s_replacementCacheBytes = 0;
-constexpr uint64_t kReplacementCacheBudgetBytes = 4294967296; // 4GB, reasonable for modern hardware?
+#if defined(__ANDROID__) || (defined(__APPLE__) && (TARGET_OS_IPHONE || TARGET_OS_TV))
+constexpr uint64_t kReplacementCacheBudgetBytes = 512ull * 1024ull * 1024ull;
+#else
+constexpr uint64_t kReplacementCacheBudgetBytes = 4294967296ull;
+#endif
+constexpr size_t kMaxIndexedReplacements = 65536u;
+constexpr size_t kMaxTrackedMisses = 8192u;
+constexpr size_t kMaxTrackedFailures = 4096u;
 constexpr uint64_t kReplacementWildcardTextureHash = 0xFFFFFFFFFFFFFFFFull;
 constexpr uint64_t kReplacementWildcardTlutHash = 0xFFFFFFFFFFFFFFFEull;
 
@@ -368,7 +379,7 @@ std::optional<RuntimeTextureKey> parse_replacement_filename(std::string_view fil
 }
 
 static std::optional<ConvertedTexture> load_texture_file(const std::filesystem::path& path) {
-  if (path.extension() == ".png") {
+  if (iequals_ascii(fs_path_to_string(path.extension()), ".png")) {
     return png::load_png_file(path);
   } else {
     return dds::load_dds_file(path);
@@ -410,10 +421,18 @@ std::optional<ConvertedTexture> load_replacement(const ReplacementIndexEntry& en
       static_cast<uint32_t>(base->format));
     return std::nullopt;
   }
+  const auto baseInfo = format_info(base->format);
+  if (baseInfo.compressed &&
+      ((base->width % baseInfo.blockWidth) != 0 || (base->height % baseInfo.blockHeight) != 0)) {
+    Log.warn("texture_replacement: skipping texture {} with unaligned compressed dimensions {}x{}",
+             fs_path_to_string(entry.path), base->width, base->height);
+    return std::nullopt;
+  }
 
   std::vector<ConvertedTexture> more;
   std::error_code ec;
-  for (uint32_t mipLevel = 1;; ++mipLevel) {
+  const uint32_t maxMips = max_texture_mip_count(base->width, base->height);
+  for (uint32_t mipLevel = 1; mipLevel < maxMips; ++mipLevel) {
     const auto mipPath = entry.path.parent_path() / fmt::format("{}_mip{}{}", fs_path_to_string(entry.path.stem()), mipLevel, fs_path_to_string(entry.path.extension()));
     if (!std::filesystem::is_regular_file(mipPath, ec)) {
       break;
@@ -442,18 +461,23 @@ std::optional<ConvertedTexture> load_replacement(const ReplacementIndexEntry& en
 
   const uint32_t mips = 1u + static_cast<uint32_t>(more.size());
   const uint64_t n = calc_texture_size(base->format, base->width, base->height, mips);
-  if (n == 0) {
+  if (n == 0 || n > SIZE_MAX) {
     return std::nullopt;
   }
 
   ByteBuffer blob{static_cast<size_t>(n)};
   uint8_t* const dst = blob.data();
+  if (dst == nullptr || blob.size() != static_cast<size_t>(n)) {
+    return std::nullopt;
+  }
   uint64_t o = 0;
   const auto append = [&](const ByteBuffer& d) noexcept -> bool {
-    if (o + d.size() > n) {
+    if (d.size() > n - o || (d.size() > 0 && d.data() == nullptr)) {
       return false;
     }
-    std::memcpy(dst + o, d.data(), d.size());
+    if (d.size() > 0) {
+      std::memcpy(dst + o, d.data(), d.size());
+    }
     o += d.size();
     return true;
   };
@@ -522,15 +546,20 @@ void build_index() noexcept {
   std::error_code ec;
   for (std::filesystem::recursive_directory_iterator it(
            s_replacementRoot,
-           std::filesystem::directory_options::skip_permission_denied |
-               std::filesystem::directory_options::follow_directory_symlink,
+           std::filesystem::directory_options::skip_permission_denied,
            ec);
        it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
     if (ec) {
       break;
     }
+    if (s_replacementIndex.size() >= kMaxIndexedReplacements) {
+      Log.warn("texture_replacement: reached maximum index size ({})", kMaxIndexedReplacements);
+      break;
+    }
 
-    if (!it->is_regular_file()) {
+    std::error_code fileEc;
+    const bool isRegular = it->is_regular_file(fileEc);
+    if (fileEc || !isRegular) {
       continue;
     }
 
@@ -553,7 +582,7 @@ void build_index() noexcept {
       continue;
     }
 
-    s_replacementIndex.try_emplace(*parsed, path);
+    s_replacementIndex.try_emplace(*parsed, ReplacementIndexEntry{path});
   }
 
   Log.info("Indexed {} texture replacements", s_replacementIndex.size());
@@ -594,7 +623,9 @@ const gfx::TextureHandle* find_cached_replacement(const RuntimeTextureKey& key) 
 gfx::TextureHandle load_replacement_texture(const RuntimeTextureKey& key, const ReplacementIndexEntry& entry) noexcept {
   const auto replacement = load_replacement(entry);
   if (!replacement.has_value()) {
-    s_failedKeys.insert(key);
+    if (s_failedKeys.size() < kMaxTrackedFailures) {
+      s_failedKeys.insert(key);
+    }
     return {};
   }
 
@@ -640,9 +671,17 @@ void cache_replacement(const RuntimeTextureKey& key, const gfx::TextureHandle& h
 }
 
 bool dump_editable_texture_dds(const RuntimeTextureKey& key, const GXTexObj_& obj) noexcept {
-  const ArrayRef<uint8_t> texData{static_cast<const uint8_t*>(obj.data), UINT32_MAX};
+  if (obj.data == nullptr || obj.width() == 0 || obj.height() == 0) {
+    return false;
+  }
   const uint32_t texWidth = obj.width();
   const uint32_t texHeight = obj.height();
+  const uint32_t texBytes = GXGetTexBufferSize(static_cast<u16>(texWidth), static_cast<u16>(texHeight),
+                                               obj.format(), false, 0);
+  if (texBytes == 0) {
+    return false;
+  }
+  const ArrayRef<uint8_t> texData{static_cast<const uint8_t*>(obj.data), texBytes};
 
   ConvertedTexture pixels;
   if (is_palette_format(obj.format())) {
@@ -668,13 +707,17 @@ bool dump_editable_texture_dds(const RuntimeTextureKey& key, const GXTexObj_& ob
 }
 
 bool report_missing_key(const RuntimeTextureKey& key, const GXTexObj_& obj) noexcept {
+  if (!g_config.allowTextureDumps) {
+    return false;
+  }
+  if (s_reportedMisses.size() >= kMaxTrackedMisses) {
+    return false;
+  }
   if (!s_reportedMisses.insert(key).second) {
     return false;
   }
 
-  if (g_config.allowTextureDumps) {
-    dump_editable_texture_dds(key, obj);
-  }
+  dump_editable_texture_dds(key, obj);
   return true;
 }
 
@@ -714,7 +757,12 @@ void register_tlut(const GXTlutObj* obj, const void* data, GXTlutFmt format, uin
 
   const size_t sz = static_cast<size_t>(entries) * 2;
   ByteBuffer buffer{sz};
-  std::memcpy(buffer.data(), static_cast<const uint8_t*>(data), sz);
+  if (sz > 0 && (buffer.data() == nullptr || buffer.size() != sz)) {
+    return;
+  }
+  if (sz > 0) {
+    std::memcpy(buffer.data(), static_cast<const uint8_t*>(data), sz);
+  }
   s_pendingTluts[obj] = {
       .size = static_cast<uint32_t>(entries) * 2,
       .format = static_cast<uint32_t>(format),

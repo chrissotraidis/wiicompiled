@@ -323,6 +323,22 @@ bool IsHostPathOpen(const std::filesystem::path& hostPath) {
     return false;
 }
 
+// True when any live handle holds a write handle on `hostPath` or owns its
+// shadow/temp file. Read-only handles on `hostPath` are allowed during safe
+// open, matching Wii IOS semantics.
+static bool IsHostPathWriteOrShadowOpen(const std::filesystem::path& hostPath,
+                                        const std::filesystem::path& tempPath) {
+    std::lock_guard<std::mutex> lock(g_fdMutex);
+    for (const auto& entry : g_fileHandles) {
+        const auto& handle = entry.second;
+        if (handle.safeCommitPath == hostPath || handle.path == tempPath ||
+            (handle.mode >= 2 && handle.path == hostPath)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Retire a handle: flush writable handles all the way to disk and, when the handle is a
 // shadow, atomically publish it over its commit target. On any failure the shadow is
 // dropped and the original is left exactly as it was, and the error is returned so the
@@ -383,23 +399,44 @@ int32_t CommitAndCloseFd(const char* who, int32_t fd, bool missingFdIsError) {
     return NAND_RESULT_OK;
 }
 
+static bool ReadGuestSafeOpenPath(uint32_t address, std::string& out, size_t maxLen = 256) {
+    out.clear();
+    if (address == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < maxLen; ++i) {
+        const uint32_t curr = address + static_cast<uint32_t>(i);
+        if (curr < address || !Memory::Contains(curr, 1)) {
+            return false;
+        }
+        const char ch = static_cast<char>(Memory::Read8(curr));
+        if (ch == '\0') {
+            return true;
+        }
+        out.push_back(ch);
+    }
+    return false;
+}
+
 extern "C" int32_t NANDSafeOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t mode,
                                      uint32_t tempBufferPtr, uint32_t tempBufferSize) {
     (void)tempBufferPtr;
     (void)tempBufferSize;
 
-    const char* path = pathPtr ? (const char*)Memory::GetPointer(pathPtr) : nullptr;
-    if (!path || !fileInfoPtr) {
-        LogNandError("NANDSafeOpen", "invalid params: path=%p fileInfo=0x%08X", path, fileInfoPtr);
+    std::string pathStr;
+    if (!ReadGuestSafeOpenPath(pathPtr, pathStr) || !fileInfoPtr || !Memory::Contains(fileInfoPtr, 0x8cu)) {
+        LogNandError("NANDSafeOpen", "invalid params: path=0x%08X fileInfo=0x%08X", pathPtr, fileInfoPtr);
         return NAND_RESULT_INVALID;
     }
+    const char* path = pathStr.c_str();
     if (mode < 1 || mode > 3) {
         LogNandError("NANDSafeOpen", "FAILED: invalid access type %u", mode);
         return NAND_RESULT_INVALID;
     }
 
     const std::filesystem::path hostPath = TranslateNandPath(path);
-    if (hostPath.empty()) {
+    if (hostPath.empty() ||
+        hostPath.lexically_normal() == GetNandBasePath().lexically_normal()) {
         LogNandError("NANDSafeOpen", "FAILED to translate path '%s'", path);
         return NAND_RESULT_INVALID;
     }
@@ -411,6 +448,10 @@ extern "C" int32_t NANDSafeOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint
     if (mode == 1) {
         // Read-only safe open reads the original in place; the library builds no scratch
         // copy for this case.
+        if (IsDirectory(hostPath)) {
+            LogNandError("NANDSafeOpen", "FAILED: '%s' is a directory", HostPathText(hostPath).c_str());
+            return NAND_RESULT_INVALID;
+        }
         if (const auto result = NandCheckSystemSaveRead("NANDSafeOpen", hostPath, mode))
             return *result;
         FILE* file = NandFopen(hostPath, "rb");
@@ -442,6 +483,11 @@ extern "C" int32_t NANDSafeOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint
     }
 
     const std::filesystem::path tempPath = SafeTempPathFor(hostPath);
+    if (IsHostPathWriteOrShadowOpen(hostPath, tempPath)) {
+        LogNandWarning("NANDSafeOpen", "FAILED: '%s' already has a live write or shadow handle",
+                       HostPathText(hostPath).c_str());
+        return NAND_RESULT_OPENFD;
+    }
     if (!DiscardStaleSafeTemp(tempPath)) {
         return NAND_RESULT_ACCESS;
     }
@@ -485,7 +531,7 @@ PPC_NATIVE_OVERRIDE(8019CB74, NANDSafeOpen_HLE, int32_t,
     (pathPtr, fileInfoPtr, mode, tempBufferPtr, tempBufferSize));
 
 extern "C" int32_t NANDSafeClose_HLE(uint32_t fileInfoPtr) {
-    if (!fileInfoPtr) {
+    if (!fileInfoPtr || !Memory::Contains(fileInfoPtr, 0x8cu)) {
         return NAND_RESULT_INVALID;
     }
 

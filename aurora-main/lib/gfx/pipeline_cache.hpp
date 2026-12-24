@@ -27,7 +27,7 @@ uint32_t queued_pipeline_count() noexcept;
 uint32_t pipeline_scene_generation() noexcept;
 
 template <typename Config>
-PipelineRef find_pipeline(ShaderType type, const Config& config, NewPipelineCallback&& cb);
+PipelineRef find_pipeline(ShaderType type, const Config& config, wgpu::RenderPipeline (*createFn)(const Config&));
 
 bool wait_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline);
 bool try_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline);

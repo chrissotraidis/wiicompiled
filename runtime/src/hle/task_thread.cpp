@@ -23,7 +23,7 @@ bool ShouldRetryThpPrepareAfterClose(uint32_t callback, uint32_t arg, uint32_t r
     if (callback != 0x80529D68u || result != 0) {
         return false;
     }
-    if (arg == 0 || !Memory::Contains(arg + 0xACu, 4)) {
+    if (arg == 0 || arg > 0xFFFFFFFFu - 0xACu || !Memory::Contains(arg + 0xACu, 4)) {
         return false;
     }
     const uint32_t state = Memory::Read32(arg + 0xACu);
@@ -40,7 +40,7 @@ bool ShouldRetryThpPrepareAfterClose(uint32_t callback, uint32_t arg, uint32_t r
 
 uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
 {
-    if (!cpu || manager == 0 || !Memory::Contains(manager + 0xACu, 4)) {
+    if (!cpu || manager == 0 || manager > 0xFFFFFFFFu - 0xB0u || !Memory::Contains(manager, 0xB0u)) {
         return 0;
     }
 
@@ -96,7 +96,13 @@ uint32_t RunMovieManagerPrepareAsync(uint32_t manager, CpuContext* cpu)
     }
 
     const uint32_t mode = Memory::Read32(manager + 0xA8u);
-    const uint32_t audioSystem = Memory::Read32(0x8088FDB8u + (mode << 2));
+    const uint64_t audioTableEntry = 0x8088FDB8ull + (static_cast<uint64_t>(mode) << 2);
+    if (audioTableEntry > 0xFFFFFFFFull - 4u ||
+        !Memory::Contains(static_cast<uint32_t>(audioTableEntry), 4)) {
+        cpu->gpr[3] = 0;
+        return 0;
+    }
+    const uint32_t audioSystem = Memory::Read32(static_cast<uint32_t>(audioTableEntry));
     uint32_t prepareResult = 0;
     {
         CpuContextScope scope(cpu);
@@ -136,7 +142,8 @@ void ClearTaskJob(uint32_t taskThread, uint32_t job)
 extern "C" void TaskThread_run_HLE_80242d7c(CpuContext* ctx) {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     const uint32_t taskThread = cpu->gpr[3];
-    if (!Memory::Contains(taskThread + kTaskMessageQueueOffset, 0x4Cu)) {
+    if (taskThread > 0xFFFFFFFFu - (kTaskMessageQueueOffset + 0x4Cu) ||
+        !Memory::Contains(taskThread + kTaskMessageQueueOffset, 0x4Cu)) {
         return;
     }
 
@@ -185,7 +192,7 @@ extern "C" void TaskThread_run_HLE_80242d7c(CpuContext* ctx) {
             }
 
             const uint32_t currentJob = Memory::Read32(taskThread + kTaskCurrentJobOffset);
-            if (currentJob != 0 && onDone != 0) {
+            if (currentJob != 0 && onDone != 0 && Memory::Contains(currentJob, kJobSize)) {
                 CpuContextScope scope(cpu);
                 cpu->gpr[3] = Memory::Read32(currentJob + kJobArgOffset);
                 InvokeIndirectCpu(onDone, cpu);

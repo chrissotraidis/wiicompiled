@@ -25,11 +25,23 @@ bool HostAccessible(uint32_t address, size_t length) {
 // The input has no size argument; the decoder stops at the end of the scan, so allow the
 // largest span below kMaxFrameBytes that stays inside the guest region.
 size_t ReadableBytes(uint32_t address) {
-    size_t length = kMaxFrameBytes;
-    while (length > 0 && !Memory::Contains(address, length)) {
-        length >>= 1;
+    if (Memory::Contains(address, kMaxFrameBytes)) {
+        return kMaxFrameBytes;
     }
-    return length;
+    if (!Memory::Contains(address, 1)) {
+        return 0;
+    }
+    size_t lo = 1;
+    size_t hi = kMaxFrameBytes;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo + 1) / 2;
+        if (Memory::Contains(address, mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
 }
 
 void CopyToGuest(uint32_t address, const std::vector<uint8_t>& bytes) {
@@ -66,6 +78,12 @@ extern "C" uint32_t THPVideoDecode_801b3bac(uint32_t file, uint32_t tileY, uint3
     }
     const size_t lumaBytes = ThpDecoder::TiledPlaneBytes(frameSize.width, frameSize.height);
     const size_t chromaBytes = ThpDecoder::TiledPlaneBytes((frameSize.width + 1) / 2, (frameSize.height + 1) / 2);
+    if (lumaBytes == 0 || chromaBytes == 0 ||
+        !Memory::Contains(tileY, lumaBytes) ||
+        !Memory::Contains(tileU, chromaBytes) ||
+        !Memory::Contains(tileV, chromaBytes)) {
+        return 27u;
+    }
 
     int32_t result = 0;
     if (HostAccessible(tileY, lumaBytes) && HostAccessible(tileU, chromaBytes) &&
@@ -80,15 +98,19 @@ extern "C" uint32_t THPVideoDecode_801b3bac(uint32_t file, uint32_t tileY, uint3
         std::vector<uint8_t> chromaU(chromaBytes);
         std::vector<uint8_t> chromaV(chromaBytes);
         result = ThpDecoder::DecodeFrame(input, inputBytes, luma.data(), chromaU.data(), chromaV.data());
-        CopyToGuest(tileY, luma);
-        CopyToGuest(tileU, chromaU);
-        CopyToGuest(tileV, chromaV);
+        if (result == 0) {
+            CopyToGuest(tileY, luma);
+            CopyToGuest(tileU, chromaU);
+            CopyToGuest(tileV, chromaV);
+        }
     }
 
-    // The SDK decoder writes the planes by locked-cache DMA, which tells GX the textures changed.
-    GxNotifyGuestRamDmaWrite(tileY, static_cast<uint32_t>(lumaBytes));
-    GxNotifyGuestRamDmaWrite(tileU, static_cast<uint32_t>(chromaBytes));
-    GxNotifyGuestRamDmaWrite(tileV, static_cast<uint32_t>(chromaBytes));
+    if (result == 0) {
+        // The SDK decoder writes the planes by locked-cache DMA, which tells GX the textures changed.
+        GxNotifyGuestRamDmaWrite(tileY, static_cast<uint32_t>(lumaBytes));
+        GxNotifyGuestRamDmaWrite(tileU, static_cast<uint32_t>(chromaBytes));
+        GxNotifyGuestRamDmaWrite(tileV, static_cast<uint32_t>(chromaBytes));
+    }
     return static_cast<uint32_t>(result);
 }
 
