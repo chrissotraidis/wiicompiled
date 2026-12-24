@@ -7,6 +7,9 @@
 #endif
 #elif defined(__ANDROID__)
 #include "kartpad/android/runtime_settings.hpp"
+namespace kartpad::android {
+bool PeekDisplaySettings(DisplaySettings* settings) noexcept;
+}
 #endif
 #include "console_identity.h"
 #include "kartpad/system/wii_country.h"

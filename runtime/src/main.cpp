@@ -28,6 +28,9 @@
 #include <TargetConditionals.h>
 #elif defined(__ANDROID__)
 #include "kartpad/android/runtime_settings.hpp"
+namespace kartpad::android {
+bool PeekDisplaySettings(DisplaySettings* settings) noexcept;
+}
 #endif
 #if !defined(_WIN32)
 #include <unistd.h>
