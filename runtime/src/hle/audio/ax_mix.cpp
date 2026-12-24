@@ -316,6 +316,7 @@ private:
         for (uint32_t i = 0; i < sizeWords; ++i) {
             m_cmdList[i] = Memory::Read16(addr + i * 2);
         }
+        m_cmdListSize = sizeWords;
     }
 
     // Everything that must be observed at mail time happens here, before the mix leaves the
@@ -460,7 +461,11 @@ private:
         const bool newFilter = m_ucodeCrc != 0 ? UCodeUsesNewFilter(m_ucodeCrc) : layout != AXCommandLayout::Old;
         bool end = false;
         m_auxOutCount = 0;
-        while (!end && idx < cmdListSize) {
+        const uint32_t effectiveSize = std::min<uint32_t>(cmdListSize, static_cast<uint32_t>(m_cmdList.size()));
+        const auto canRead = [effectiveSize](uint32_t cur, uint32_t count) {
+            return cur <= effectiveSize && count <= effectiveSize - cur;
+        };
+        while (!end && idx < effectiveSize) {
             const uint16_t cmd = m_cmdList[idx++];
             uint16_t volume = 0;
             uint16_t frames = 0;
@@ -468,21 +473,25 @@ private:
             uint32_t addr2 = 0;
             const DecodedCommand decoded = DecodeCommand(cmd, layout);
             if (decoded.setsPbAddress) {
+                if (!canRead(idx, 2)) break;
                 oldPbAddr = ReadAddress(idx);
                 continue;
             }
 
             switch (decoded.cmd) {
             case CMD_SETUP:
+                if (!canRead(idx, 2)) { end = true; break; }
                 addr = ReadAddress(idx);
                 SetupProcessing(addr);
                 break;
             case CMD_ADD_TO_LR:
             case CMD_SUB_TO_LR:
+                if (!canRead(idx, 2)) { end = true; break; }
                 addr = ReadAddress(idx);
                 AddToLR(addr, decoded.cmd == CMD_SUB_TO_LR);
                 break;
             case CMD_ADD_SUB_TO_LR:
+                if (!canRead(idx, 2)) { end = true; break; }
                 addr = ReadAddress(idx);
                 AddSubToLR(addr);
                 break;
@@ -490,6 +499,7 @@ private:
                 if (UsesStashedPbAddress(layout)) {
                     ProcessPBList(oldPbAddr, newFilter, true);
                 } else {
+                    if (!canRead(idx, 2)) { end = true; break; }
                     addr = ReadAddress(idx);
                     ProcessPBList(addr, newFilter, false);
                 }
@@ -497,6 +507,7 @@ private:
             case CMD_MIX_AUXA:
             case CMD_MIX_AUXB:
             case CMD_MIX_AUXC:
+                if (!canRead(idx, 5)) { end = true; break; }
                 volume = m_cmdList[idx++];
                 addr = ReadAddress(idx);
                 addr2 = ReadAddress(idx);
@@ -504,6 +515,7 @@ private:
                 break;
             case CMD_UPL_AUXA_MIX_LRSC:
             case CMD_UPL_AUXB_MIX_LRSC: {
+                if (!canRead(idx, 13)) { end = true; break; }
                 volume = m_cmdList[idx++];
                 std::array<uint32_t, 6> addresses{};
                 for (uint32_t& out : addresses) {
@@ -513,19 +525,24 @@ private:
                 break;
             }
             case CMD_COMPRESSOR:
+                if (!canRead(idx, 4)) { end = true; break; }
                 volume = m_cmdList[idx++];
                 frames = m_cmdList[idx++];
                 addr = ReadAddress(idx);
                 RunCompressor(volume, frames, addr);
                 break;
             case CMD_OUTPUT:
-            case CMD_OUTPUT_DPL2:
+            case CMD_OUTPUT_DPL2: {
+                const uint32_t need = OutputCarriesVolume(layout) ? 5u : 4u;
+                if (!canRead(idx, need)) { end = true; break; }
                 volume = OutputCarriesVolume(layout) ? m_cmdList[idx++] : 0x8000u;
                 addr = ReadAddress(idx);
                 addr2 = ReadAddress(idx);
                 OutputSamples(addr2, addr, volume, decoded.cmd == CMD_OUTPUT_DPL2);
                 break;
+            }
             case CMD_WM_OUTPUT: {
+                if (!canRead(idx, 8)) { end = true; break; }
                 std::array<uint32_t, 4> addresses{};
                 for (uint32_t& out : addresses) {
                     out = ReadAddress(idx);
@@ -814,7 +831,7 @@ private:
         case PBLayout::SkipUpdatesAndBiquadGap:
             out[0] = {0, 0, updatesBegin};
             out[1] = {updatesBegin, updatesEnd, gapBegin - updatesEnd};
-            out[2] = {gapBegin, gapEnd, pbBytes - gapEnd};
+            out[2] = {updatesBegin + (gapBegin - updatesEnd), gapEnd, pbBytes - gapEnd};
             return 3;
         case PBLayout::SkipUpdatesOnly:
         case PBLayout::Unknown:

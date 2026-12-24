@@ -54,8 +54,23 @@ static int64_t days_now() { return static_cast<int64_t>(std::time(nullptr) / 864
 
 static void init_abort() {
   cache_broken = true;
-  sqlite3_close(db);
-  db = nullptr;
+  if (load_stmt != nullptr) {
+    sqlite3_finalize(load_stmt);
+    load_stmt = nullptr;
+  }
+  if (store_stmt != nullptr) {
+    sqlite3_finalize(store_stmt);
+    store_stmt = nullptr;
+  }
+  if (touch_stmt != nullptr) {
+    sqlite3_finalize(touch_stmt);
+    touch_stmt = nullptr;
+  }
+  g_pendingTouches.clear();
+  if (db != nullptr) {
+    sqlite3_close(db);
+    db = nullptr;
+  }
 }
 
 static int check(int ret) {
@@ -319,7 +334,7 @@ size_t load_from_cache(void const* key, size_t keySize, void* value, size_t valu
     } else {
       g_hitBytes.fetch_add(static_cast<uint64_t>(foundSize), std::memory_order_relaxed);
     }
-    if (sqlite3_column_int64(load_stmt, 3) != days_now()) {
+    if (value == nullptr && sqlite3_column_int64(load_stmt, 3) != days_now() && g_pendingTouches.size() < 8192) {
       g_pendingTouches.push_back(keyHash);
     }
 
@@ -353,6 +368,7 @@ size_t load_from_cache(void const* key, size_t keySize, void* value, size_t valu
     foundSize = 0;
   } else {
     Log.error("Looking up cache key failed: {}", sqlite3_errmsg(db));
+    check(sqlite3_reset(load_stmt));
     return 0;
   }
 
@@ -414,9 +430,11 @@ void store_to_cache(void const* key, size_t keySize, void const* value, size_t v
   if (ret != SQLITE_DONE) {
     // Error or something
     Log.error("Failed to insert row: {}", sqlite3_errmsg(db));
+    sqlite3_reset(store_stmt);
+    sqlite3_bind_null(store_stmt, 2);
+    sqlite3_bind_null(store_stmt, 4);
     return;
   }
-
   check(sqlite3_reset(store_stmt));
   check(sqlite3_bind_null(store_stmt, 2));
   check(sqlite3_bind_null(store_stmt, 4));
@@ -430,6 +448,7 @@ void cache_shutdown() {
   compress_buffer.clear();
 #endif
   flush_touches();
+  g_pendingTouches.clear();
   check(sqlite3_finalize(load_stmt));
   check(sqlite3_finalize(store_stmt));
   check(sqlite3_finalize(touch_stmt));
@@ -438,6 +457,7 @@ void cache_shutdown() {
   touch_stmt = nullptr;
   check(sqlite3_close(db));
   db = nullptr;
+  cache_broken = false;
 }
 
 BlobCacheStats blob_cache_stats() noexcept {

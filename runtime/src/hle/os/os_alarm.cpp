@@ -377,13 +377,24 @@ PPC_NATIVE_OVERRIDE_VOID(801A0870, OSSetAlarm_HLE_801a0870, (CpuContext* ctx), (
 
 extern "C" void OS_HLE_ProcessAlarms(int maxToProcess)
 {
-    CpuContext* cpu = TryGetCpuContext();
-    if (!cpu) {
-        cpu = &GetPersistentCpuContext();
+    if (maxToProcess <= 0) {
+        return;
     }
+    // Called from PPCMtdec mid-function (e.g. SetTimer/InsertAlarm/OSCancelAlarm).
+    // Run due alarm handlers on a scratch interrupt context and keep reschedules
+    // deferred so the caller's live registers and critical section are preserved.
+    GuestInterruptCallbackContext interrupt;
+    CpuContext* cpu = interrupt.get();
     // R13 should always point at the SDA base; force it if translated code clobbered it.
     EnsureSda1Base(cpu, true);
-    ProcessAlarmQueue(cpu, maxToProcess);
+    IncrementSchedulerDisableCount();
+    try {
+        ProcessAlarmQueue(cpu, maxToProcess);
+    } catch (...) {
+        DecrementSchedulerDisableCount();
+        throw;
+    }
+    DecrementSchedulerDisableCount();
 }
 
 extern "C" void OS_HLE_ProcessAlarmsDeferred(int maxToProcess)
@@ -446,20 +457,24 @@ extern "C" void OS__SetPeriodicAlarm_801a08e0(CpuContext* ctx)
 
     const int32_t level = OS__DisableInterrupts_801a65ac();
 
-    Memory::Write32(alarm + kAlarmPeriodLoOffset, periodLo);
-    Memory::Write32(alarm + kAlarmPeriodHiOffset, periodHi);
+    try {
+        Memory::Write32(alarm + kAlarmPeriodLoOffset, periodLo);
+        Memory::Write32(alarm + kAlarmPeriodHiOffset, periodHi);
 
-    cpu->gpr[3] = startHi;
-    cpu->gpr[4] = startLo;
-    func_801AADE0(cpu);
-    Memory::Write32(alarm + 0x20u, cpu->gpr[3]);
-    Memory::Write32(alarm + 0x24u, cpu->gpr[4]);
+        cpu->gpr[3] = startHi;
+        cpu->gpr[4] = startLo;
+        func_801AADE0(cpu);
+        Memory::Write32(alarm + 0x20u, cpu->gpr[3]);
+        Memory::Write32(alarm + 0x24u, cpu->gpr[4]);
 
-    cpu->gpr[3] = alarm;
-    cpu->gpr[5] = 0;
-    cpu->gpr[6] = 0;
-    cpu->gpr[7] = handler;
-    func_801A0620(cpu);
+        cpu->gpr[3] = alarm;
+        cpu->gpr[5] = 0;
+        cpu->gpr[6] = 0;
+        cpu->gpr[7] = handler;
+        func_801A0620(cpu);
+    } catch (const ::Memory::AccessViolation& e) {
+        LogMemoryError(RT_TAG_OS, "OSSetPeriodicAlarm", e);
+    }
 
     cpu->gpr[3] = static_cast<uint32_t>(OS__RestoreInterrupts_801a65d4(level));
 }

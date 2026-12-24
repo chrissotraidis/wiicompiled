@@ -1555,6 +1555,10 @@ int RuntimeMain(int argc, char** argv) {
             ShutdownProcessTranscript();
             return 1;
         }
+        // Apply persisted runtime settings (including disabled post-processing
+        // paths such as Disable Bloom) before installing the mobile overlay
+        // host so initial menu state matches persisted config (#632).
+        settings_overlay::InitializeRuntimeSettings();
 #if defined(__APPLE__) && TARGET_OS_IOS
         KartPadMobileRuntimeHostInstall(auroraInfo.window);
 #endif
@@ -1571,7 +1575,6 @@ int RuntimeMain(int argc, char** argv) {
         GxGuestWrite::InstallAuroraHooks();
         UpdateMkwDynamicAspectSurface(auroraInfo.windowSize.native_fb_width,
                                       auroraInfo.windowSize.native_fb_height);
-        settings_overlay::InitializeRuntimeSettings();
         const char *viewportPolicy = g_dynamicAspectRatioEnabled ? "stretch" : "fit";
         const char *presentAspect = configWidescreen ? "surface (dynamic EGG canvas)" : "4:3";
 #if defined(__APPLE__) && TARGET_OS_IOS

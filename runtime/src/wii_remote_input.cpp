@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -452,12 +453,16 @@ void SDLCALL LogSdlMessage(void*, int category, SDL_LogPriority priority, const 
         // Device paths in these messages keep changing (/dev/hidrawN climbs with
         // hotplug churn), so cap the set instead of holding one string per line
         // for the whole session.
+        static std::mutex s_seenMutex;
         static std::unordered_set<std::string> s_seen;
-        if (s_seen.size() >= 256) {
-            s_seen.clear();
-        }
-        if (!s_seen.insert(message).second) {
-            return;
+        {
+            std::lock_guard<std::mutex> lock(s_seenMutex);
+            if (s_seen.size() >= 256) {
+                s_seen.clear();
+            }
+            if (!s_seen.insert(message).second) {
+                return;
+            }
         }
         RT_LOG("sdl") << message << " (further identical messages suppressed)" << std::endl;
         return;
@@ -533,7 +538,7 @@ void RescanNow() {
     // FinishRescan() a few frames later. Flipping 1->0->1 within one frame does
     // nothing: SDL only ever sees the final "1".
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_WII, "0");
-    g_driverOffSinceMs = SDL_GetTicks();
+    g_driverOffSinceMs = std::max<uint64_t>(SDL_GetTicks(), 1u);
     if (g_scanCount < 3) {
         RT_LOG(RT_TAG_CONFIG) << "Wii Remote rescan #" << (g_scanCount + 1) << ": HIDAPI Wii driver disabled"
                               << std::endl;

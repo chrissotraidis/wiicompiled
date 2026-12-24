@@ -68,8 +68,8 @@ std::array<BoundTexInfo, 8> g_boundTexMaps{};
 namespace {
 
 // A whole GXLoadTexObj call resolves the same guest address several times, so memoising the last
-// slot turns all but the first lookup into a pointer compare. Safe because g_TexObjMeta is
-// node-based and never erased from, so element references stay valid across rehashes.
+// slot turns all but the first lookup into a pointer compare. Cleared whenever
+// EvictOverwrittenGxObjectsForDma erases from g_TexObjMeta.
 uint32_t g_texObjSlotMemoAddr = 0;
 TexObjSlot* g_texObjSlotMemo = nullptr;
 
@@ -641,6 +641,72 @@ extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size);
 // cache stores) that the SDK brackets with DCInvalidateRange rather than a flush, so the normal
 // DC flush/store interceptors never see them. Without this call, GX caches keyed on guest bytes
 // keep serving stale contents and a reloaded track reuses old texture pixels at the same address.
+static void EvictOverwrittenGxObjectsForDma(uint32_t addr, uint32_t size) {
+    // Only bulk destructive RAM overwrites (e.g. DVD/course loads overwriting recycled heaps)
+    // sweep cached GXTexObj/GXTlutObj descriptors to prevent multi-course growth.
+    if (size < 4096u) {
+        return;
+    }
+    const uint64_t dmaStart = CanonicalizeGxMainRamAddress(addr);
+    const uint64_t dmaEnd = dmaStart + size;
+    constexpr uint64_t kTexObjBytes = 32u;
+    constexpr uint64_t kTlutObjBytes = 12u;
+
+    {
+        std::lock_guard<std::mutex> guard(g_texObjMutex);
+        bool erasedAny = false;
+        for (auto it = g_TexObjMeta.begin(); it != g_TexObjMeta.end();) {
+            const uint64_t objStart = CanonicalizeGxMainRamAddress(it->first);
+            if (objStart + kTexObjBytes > dmaStart && objStart < dmaEnd) {
+                for (BoundTexInfo& bound : g_boundTexMaps) {
+                    if (bound.objAddr == it->first) {
+                        bound = BoundTexInfo{};
+                    }
+                }
+                it = g_TexObjMeta.erase(it);
+                erasedAny = true;
+            } else {
+                ++it;
+            }
+        }
+        if (erasedAny) {
+            // Clear memo and interval tables immediately so no dangling TexObjSlot* remains.
+            g_texObjSlotMemo = nullptr;
+            g_texObjSlotMemoAddr = 0;
+            g_texObjIntervals.clear();
+            g_texObjIntervalsPending.clear();
+            g_texObjIntervalsRebuildAll = true;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(g_tlutObjMutex);
+        bool erasedTlut = false;
+        for (auto it = g_TlutObjMeta.begin(); it != g_TlutObjMeta.end();) {
+            const uint64_t objStart = CanonicalizeGxMainRamAddress(it->first);
+            if (objStart + kTlutObjBytes > dmaStart && objStart < dmaEnd) {
+                g_HostTlutObjMap.erase(it->first);
+                it = g_TlutObjMeta.erase(it);
+                erasedTlut = true;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = g_HostTlutObjMap.begin(); it != g_HostTlutObjMap.end();) {
+            const uint64_t objStart = CanonicalizeGxMainRamAddress(it->first);
+            if (objStart + kTlutObjBytes > dmaStart && objStart < dmaEnd) {
+                it = g_HostTlutObjMap.erase(it);
+                erasedTlut = true;
+            } else {
+                ++it;
+            }
+        }
+        if (erasedTlut) {
+            g_tlutObjBoundsDirty = true;
+        }
+    }
+}
+
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size) {
     if (size == 0) {
         return;
@@ -648,6 +714,14 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size) {
     MarkTexObjsDirtyForRange(addr, size);
     MarkTlutObjsDirtyForRange(addr, size);
     GxNotifyDisplayListMemoryWrite(addr, size);
+}
+
+extern "C" void GxNotifyGuestRamOverwrite(uint32_t addr, uint32_t size) {
+    if (size == 0) {
+        return;
+    }
+    EvictOverwrittenGxObjectsForDma(addr, size);
+    GxNotifyGuestRamDmaWrite(addr, size);
 }
 
 GXTlutObj* CreateHostTlutObj(uint32_t addr) {

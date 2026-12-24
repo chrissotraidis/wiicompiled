@@ -39,7 +39,8 @@ bool SixtyOnlyMode() {
         return false;
     }
     const uint32_t racedata = Memory::Read32(kRacedataPointer);
-    if (!Memory::Contains(racedata + kGameModeOffset, 4)) {
+    if (racedata == 0 || racedata > 0xFFFFFFFFu - kGameModeOffset ||
+        !Memory::Contains(racedata + kGameModeOffset, 4)) {
         return false;
     }
     const uint32_t mode = Memory::Read32(racedata + kGameModeOffset);
@@ -58,7 +59,8 @@ extern "C" __attribute__((visibility("default"))) void RuntimeFrameRateLockHook(
     const bool enabled = g_enabled.load(std::memory_order_relaxed);
     const uint32_t requested = ctx->gpr[4];
     const uint32_t scene = ctx->gpr[3];
-    const uint32_t scene_kind = Memory::Contains(scene + kSceneKindOffset, 4)
+    const uint32_t scene_kind = (scene != 0 && scene <= 0xFFFFFFFFu - kSceneKindOffset &&
+                                 Memory::Contains(scene + kSceneKindOffset, 4))
                                     ? Memory::Read32(scene + kSceneKindOffset)
                                     : 0xFFFFFFFFu;
     bool forced = false;

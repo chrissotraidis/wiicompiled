@@ -64,7 +64,7 @@ std::string GuestString(uint32_t address) {
     if (address == 0) {
         return text;
     }
-    for (uint32_t i = 0; i < 64 && Memory::Contains(address + i); ++i) {
+    for (uint32_t i = 0; i < 64 && address <= 0xFFFFFFFFu - i && Memory::Contains(address + i); ++i) {
         const char c = static_cast<char>(Memory::Read8(address + i));
         if (c == 0) {
             break;
@@ -90,12 +90,21 @@ void OnLoadKartArchive(CpuContext* ctx) {
         return;
     }
     const uint32_t racedata = Racedata();
-    if (racedata == 0 || Memory::Read8(racedata + kScreenCountOffset) != 1 || ctx->gpr[8] != 0) {
+    if (racedata == 0 || racedata > 0xFFFFFFFFu - kScreenCountOffset ||
+        !Memory::Contains(racedata + kScreenCountOffset, 1) ||
+        Memory::Read8(racedata + kScreenCountOffset) != 1 || ctx->gpr[8] != 0) {
         return;
     }
     // The caller read vehicle and character from this player's entry; check we are looking at the
     // same one before trusting its type.
-    const uint32_t entry = racedata + player * kPlayerStride;
+    const uint32_t entryOffset = player * kPlayerStride;
+    if (racedata > 0xFFFFFFFFu - (entryOffset + kPlayerTypeOffset + 4u)) {
+        return;
+    }
+    const uint32_t entry = racedata + entryOffset;
+    if (!Memory::Contains(entry + kPlayerVehicleOffset, 12)) {
+        return;
+    }
     const uint32_t vehicle = ctx->gpr[5];
     const uint32_t character = ctx->gpr[6];
     if (Memory::Read32(entry + kPlayerVehicleOffset) != vehicle ||
@@ -104,9 +113,15 @@ void OnLoadKartArchive(CpuContext* ctx) {
         ctx->gpr[7] > 2u) {
         return;
     }
-    const std::string vehiclePart = "/Race/Kart/" + GuestString(Memory::Read32(kVehicleNames + vehicle * 4)) +
-                                    GuestString(Memory::Read32(kTeamSuffixes + ctx->gpr[7] * 4)) + "-";
+    const uint32_t vehicleSlot = kVehicleNames + vehicle * 4;
+    const uint32_t teamSlot = kTeamSuffixes + ctx->gpr[7] * 4;
     const uint32_t nameSlot = kCharacterNames + character * 4;
+    if (!Memory::Contains(vehicleSlot, 4) || !Memory::Contains(teamSlot, 4) ||
+        !Memory::Contains(nameSlot, 4)) {
+        return;
+    }
+    const std::string vehiclePart = "/Race/Kart/" + GuestString(Memory::Read32(vehicleSlot)) +
+                                    GuestString(Memory::Read32(teamSlot)) + "-";
     std::string path = vehiclePart + GuestString(Memory::Read32(nameSlot)) + "_4.szs";
     if (DVDResolveHostPathForTest(path.c_str()) == nullptr) {
         RT_LOGF(RT_TAG_RUNTIME, "low-detail karts: no %s, player %u keeps the full model\n", path.c_str(),

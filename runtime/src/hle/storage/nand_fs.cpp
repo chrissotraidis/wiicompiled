@@ -301,7 +301,8 @@ static bool ExtractFromU8(const std::filesystem::path& archivePath, const char* 
 
     file.seekg(0, std::ios::end);
     const std::streamsize size = file.tellg();
-    if (size < 0x20) {
+    constexpr std::streamsize kMaxU8ArchiveBytes = 32 * 1024 * 1024;
+    if (size < 0x20 || size > kMaxU8ArchiveBytes) {
         return false;
     }
     file.seekg(0, std::ios::beg);
@@ -317,14 +318,17 @@ static bool ExtractFromU8(const std::filesystem::path& archivePath, const char* 
     }
 
     const uint32_t rootOffset = BigEndian::Read32(data.data() + 0x04);
-    if (rootOffset + 0x0C > data.size()) {
+    if (rootOffset > data.size() || data.size() - rootOffset < 0x0Cu) {
         return false;
     }
 
     const U8Node* root = reinterpret_cast<const U8Node*>(data.data() + rootOffset);
     const uint32_t nodeCount = BigEndian::Read32(reinterpret_cast<const uint8_t*>(&root->size));
-    const uint32_t nodeTableSize = nodeCount * sizeof(U8Node);
-    const uint32_t stringTableOffset = rootOffset + nodeTableSize;
+    const size_t nodeTableSize = static_cast<size_t>(nodeCount) * sizeof(U8Node);
+    if (nodeCount == 0 || nodeCount > (data.size() - rootOffset) / sizeof(U8Node)) {
+        return false;
+    }
+    const size_t stringTableOffset = static_cast<size_t>(rootOffset) + nodeTableSize;
     if (stringTableOffset >= data.size()) {
         return false;
     }
@@ -344,27 +348,37 @@ static bool ExtractFromU8(const std::filesystem::path& archivePath, const char* 
             break;
         }
 
-        const U8Node* node = reinterpret_cast<const U8Node*>(data.data() + rootOffset + index * sizeof(U8Node));
+        const U8Node* node = reinterpret_cast<const U8Node*>(
+            data.data() + static_cast<size_t>(rootOffset) + static_cast<size_t>(index) * sizeof(U8Node));
         const uint32_t typeAndName = BigEndian::Read32(reinterpret_cast<const uint8_t*>(&node->typeAndNameOffset));
         const uint32_t nameOffset = typeAndName & 0x00FFFFFFu;
         const bool isDir = (typeAndName >> 24) != 0;
-        if (stringTableOffset + nameOffset >= data.size()) {
+        if (nameOffset >= data.size() - stringTableOffset) {
             return false;
         }
 
-        const char* name = reinterpret_cast<const char*>(data.data() + stringTableOffset + nameOffset);
-        const std::string fullPath = stack.back().path + name;
+        const char* nameStart = reinterpret_cast<const char*>(data.data() + stringTableOffset + nameOffset);
+        const size_t maxNameLen = data.size() - (stringTableOffset + nameOffset);
+        const void* nul = std::memchr(nameStart, '\0', maxNameLen);
+        if (!nul) {
+            return false;
+        }
+        const std::string nameStr(nameStart, static_cast<const char*>(nul) - nameStart);
+        const std::string fullPath = stack.back().path + nameStr;
 
         if (isDir) {
+            if (stack.size() >= 64) {
+                return false;
+            }
             const uint32_t endIndex = BigEndian::Read32(reinterpret_cast<const uint8_t*>(&node->size));
             stack.push_back({fullPath + "/", endIndex});
             continue;
         }
 
-        if (fullPath == targetName || std::strcmp(name, targetName) == 0) {
+        if (fullPath == targetName || nameStr == targetName) {
             const uint32_t fileOffset = BigEndian::Read32(reinterpret_cast<const uint8_t*>(&node->dataOffset));
             const uint32_t fileSize = BigEndian::Read32(reinterpret_cast<const uint8_t*>(&node->size));
-            if (fileOffset + fileSize > data.size()) {
+            if (fileOffset > data.size() || fileSize > data.size() - fileOffset) {
                 return false;
             }
             outData.assign(data.begin() + fileOffset, data.begin() + fileOffset + fileSize);
@@ -379,6 +393,35 @@ static bool ExtractFromU8(const std::filesystem::path& archivePath, const char* 
 // as an argument and the path predicate below hard-codes the same name.
 static constexpr char kFaceLibResourceName[] = "RFL_Res.dat";
 static constexpr char kFaceLibDatabasePath[] = "/shared2/menu/FaceLib/RFL_DB.dat";
+
+static bool AtomicWriteSeedFile(const std::filesystem::path& hostPath, const uint8_t* data, size_t size) {
+    CreateParentDirectories(hostPath);
+    const std::filesystem::path tmpPath = hostPath.string() + ".seed.tmp";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            LogNandError("FaceLibSeed", "Failed to create %s", HostPathText(tmpPath).c_str());
+            return false;
+        }
+        out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+        out.flush();
+        if (!out) {
+            LogNandError("FaceLibSeed", "Failed to write %s", HostPathText(tmpPath).c_str());
+            std::error_code removeEc;
+            std::filesystem::remove(tmpPath, removeEc);
+            return false;
+        }
+    }
+    std::error_code renameEc;
+    std::filesystem::rename(tmpPath, hostPath, renameEc);
+    if (renameEc) {
+        std::error_code removeEc;
+        std::filesystem::remove(tmpPath, removeEc);
+        LogNandError("FaceLibSeed", "Failed to commit %s", HostPathText(hostPath).c_str());
+        return false;
+    }
+    return true;
+}
 
 bool SeedFaceLibResource(const std::filesystem::path& hostPath) {
     std::vector<uint8_t> payload;
@@ -395,20 +438,7 @@ bool SeedFaceLibResource(const std::filesystem::path& hostPath) {
         return false;
     }
 
-    CreateParentDirectories(hostPath);
-
-    std::ofstream out(hostPath, std::ios::binary);
-    if (!out) {
-        LogNandError("FaceLibSeed", "Failed to create %s", HostPathText(hostPath).c_str());
-        return false;
-    }
-    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-    if (!out) {
-        LogNandError("FaceLibSeed", "Failed to write %s", HostPathText(hostPath).c_str());
-        return false;
-    }
-
-    return true;
+    return AtomicWriteSeedFile(hostPath, payload.data(), payload.size());
 }
 
 bool IsFaceLibResourcePath(const char* path) {
@@ -429,19 +459,7 @@ bool SeedFaceLibFile(const char* wiiPath, const std::filesystem::path& hostPath)
 
     const auto database = kartpad::mii::CreateSeedDatabase(
         RuntimeConsoleIdentity::Current().mac);
-    CreateParentDirectories(hostPath);
-    std::ofstream out(hostPath, std::ios::binary);
-    if (!out) {
-        LogNandError("FaceLibSeed", "Failed to create %s", hostPath.c_str());
-        return false;
-    }
-    out.write(reinterpret_cast<const char*>(database.data()),
-              static_cast<std::streamsize>(database.size()));
-    if (!out) {
-        LogNandError("FaceLibSeed", "Failed to write %s", hostPath.c_str());
-        return false;
-    }
-    return true;
+    return AtomicWriteSeedFile(hostPath, database.data(), database.size());
 }
 
 std::optional<int32_t> NandCheckSystemSaveRead(const char* who,
@@ -507,9 +525,14 @@ int NandSeekOrigin(int32_t whence) {
 
 NandFileExtent NandProbeFileExtent(FILE* file) {
     NandFileExtent extent;
-    extent.position = std::ftell(file);
-    std::fseek(file, 0, SEEK_END);
-    extent.size = std::ftell(file);
+    const long pos = std::ftell(file);
+    extent.position = pos >= 0 ? pos : 0;
+    if (std::fseek(file, 0, SEEK_END) == 0) {
+        const long end = std::ftell(file);
+        extent.size = end >= 0 ? end : 0;
+    } else {
+        extent.size = 0;
+    }
     std::fseek(file, extent.position, SEEK_SET);
     return extent;
 }

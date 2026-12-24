@@ -22,6 +22,7 @@ extern "C" float KartPadMobileFpsOverlayScale();
 #include "wii_remote_input.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_keyboard.h>
@@ -168,6 +169,7 @@ constexpr std::array<const char*, PAD_BUTTON_COUNT> kWiimoteNunchukPreset = {
     "back",          // Z: Minus
     "unmapped",      // L: Nunchuk Z arrives on the left-trigger axis
     "south",         // R: Wii Remote B / drift
+    "dpad_up", "dpad_down", "dpad_left", "dpad_right",
 };
 
 // PlayStation layout: bumpers drive the GC triggers, Z moves to Create/Share.
@@ -905,6 +907,9 @@ void DrawControllerSettings() {
     if (ImGui::Button("Wii Remote + Nunchuk (Experimental)")) {
         const uint32_t port = static_cast<uint32_t>(g_controllerPort);
         for (size_t i = 0; i < kControllerButtons.size(); ++i) {
+            if (kWiimoteNunchukPreset[i] == nullptr) {
+                continue;
+            }
             if (const NativeButtonItem* native = FindNativeButton(kWiimoteNunchukPreset[i])) {
                 PADSetButtonMapping(port,
                     PADButtonMapping{native->nativeButton, kControllerButtons[i].padButton});
@@ -1674,10 +1679,18 @@ void ReleaseControllers() noexcept {
     if (queued) SDL_Delay(120);
 }
 
+bool FrameReadyForOverlay() noexcept {
+    aurora_wait_for_frame_worker();
+    const ImGuiContext* context = ImGui::GetCurrentContext();
+    return context != nullptr && context->WithinFrameScope;
+}
+
 void Draw() noexcept {
     // Wait for the frame worker's DONE phase before RefreshHostSettings() so live
     // aspect/viewport updates and ImGui commands never race the async frame worker.
-    aurora_wait_for_frame_worker();
+    if (!FrameReadyForOverlay()) {
+        return;
+    }
     RefreshHostSettings();
     // Also drive the Wii Remote rescan from here: PADRead runs it too, but this
     // runs once per presented frame whatever the game is doing (e.g. sitting in
