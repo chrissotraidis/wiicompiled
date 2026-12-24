@@ -5,6 +5,8 @@
 #if TARGET_OS_IOS || TARGET_OS_TV
 #include "kartpad_mobile_runtime_host.h"
 #endif
+#elif defined(__ANDROID__)
+#include "kartpad/android/runtime_settings.hpp"
 #endif
 #include "console_identity.h"
 #include "kartpad/system/wii_country.h"
@@ -65,6 +67,11 @@ extern "C" uint32_t SCGetAspectRatio_HLE()
     KartPadMobileRuntimeSettings settings{};
     if (KartPadMobileReadRuntimeSettings(&settings)) {
         widescreen = settings.aspectRatioMode != 0;
+    }
+#elif defined(__ANDROID__)
+    kartpad::android::DisplaySettings settings{};
+    if (kartpad::android::PeekDisplaySettings(&settings)) {
+        widescreen = settings.aspect_mode != 0;
     }
 #endif
     return widescreen ? 1u : 0u;

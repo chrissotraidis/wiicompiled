@@ -26,6 +26,8 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#elif defined(__ANDROID__)
+#include "kartpad/android/runtime_settings.hpp"
 #endif
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -1519,6 +1521,14 @@ int RuntimeMain(int argc, char** argv) {
             resolutionMultiplier = std::clamp(mobileSettings.resolutionScale, 1.0f, 4.0f);
             settings_overlay::SetShowFpsForHost(mobileSettings.showFps != 0);
         }
+#elif defined(__ANDROID__)
+        kartpad::android::DisplaySettings androidSettings{};
+        if (kartpad::android::PeekDisplaySettings(&androidSettings)) {
+            mobileAspectMode = std::clamp(androidSettings.aspect_mode, 0, 2);
+            configWidescreen = mobileAspectMode != 0;
+            resolutionMultiplier = std::clamp(androidSettings.resolution_scale, 0.5f, 4.0f);
+            settings_overlay::SetShowFpsForHost(androidSettings.show_fps);
+        }
 #endif
         auroraConfig.windowWidth = configWidescreen ? 854 : 640;
         auroraConfig.windowHeight = 480;
@@ -1537,7 +1547,7 @@ int RuntimeMain(int argc, char** argv) {
                                          RuntimeConfigFile::TextureDumps(false);
         // No vsync knob: aurora always configures a non-blocking present mode.
         auroraConfig.desiredBackend = BACKEND_AUTO;
-#if defined(__APPLE__) && TARGET_OS_IOS
+#if (defined(__APPLE__) && TARGET_OS_IOS) || defined(__ANDROID__)
         ConfigureMkwMobileAspectMode(mobileAspectMode, auroraConfig.windowWidth,
                                      auroraConfig.windowHeight);
 #else
@@ -1638,12 +1648,12 @@ int RuntimeMain(int argc, char** argv) {
         settings_overlay::InitializeRuntimeSettings();
         const char *viewportPolicy = g_dynamicAspectRatioEnabled ? "stretch" : "fit";
         const char *presentAspect = configWidescreen ? "surface (dynamic EGG canvas)" : "4:3";
-#if defined(__APPLE__) && TARGET_OS_IOS
+#if (defined(__APPLE__) && TARGET_OS_IOS) || defined(__ANDROID__)
         presentAspect = mobileAspectMode == 2 ? "surface (dynamic EGG canvas)" :
                         mobileAspectMode == 1 ? "16:9" : "4:3";
 #endif
         RT_LOG(RT_TAG_CONFIG) << "video.widescreen=" << (configWidescreen ? "true" : "false")
-#if defined(__APPLE__) && TARGET_OS_IOS
+#if (defined(__APPLE__) && TARGET_OS_IOS) || defined(__ANDROID__)
                   << " mobileAspectMode=" << mobileAspectMode
 #endif
                   << " SCGetAspectRatio=" << (configWidescreen ? 1 : 0)
