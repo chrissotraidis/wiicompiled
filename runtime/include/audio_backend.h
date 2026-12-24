@@ -56,8 +56,6 @@ private:
 #if defined(__ANDROID__)
     bool m_eventWatchRegistered = false;
     std::atomic<bool> m_suspendedForBackground{false};
-    std::atomic<bool> m_pendingBackgroundSuspend{false};
-    std::atomic<bool> m_pendingForegroundResume{false};
     std::atomic<bool> m_needsSubsystemReset{false};
     uint64_t m_nextReopenAttemptMs = 0;
 #endif

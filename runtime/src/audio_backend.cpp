@@ -87,6 +87,8 @@ bool AudioBackend::OpenPlaybackStreamLocked(uint32_t sampleRate, uint32_t channe
 #if defined(__ANDROID__)
 namespace {
 std::atomic<bool> g_resettingAudioSubsystem{false};
+std::atomic<bool> g_pendingBackgroundSuspend{false};
+std::atomic<bool> g_pendingForegroundResume{false};
 uint64_t g_nextSubsystemResetAttemptMs = 0;
 constexpr uint64_t kSubsystemResetCooldownMs = 1000u;
 
@@ -122,15 +124,15 @@ void AudioBackend::OnAndroidLifecycleEvent(const SDL_Event& event) {
     }
     if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
         m_suspendedForBackground.store(true, std::memory_order_release);
-        m_pendingForegroundResume.store(false, std::memory_order_release);
-        m_pendingBackgroundSuspend.store(true, std::memory_order_release);
+        g_pendingForegroundResume.store(false, std::memory_order_release);
+        g_pendingBackgroundSuspend.store(true, std::memory_order_release);
         // Never block on m_mutex inside an SDL event watch callback: SDL holds its internal
         // event-watcher lock here, while the audio thread holds m_mutex across SDL audio calls.
         // Try-lock closes AAudio immediately in the common case without AB-BA deadlock risk;
         // if m_mutex is busy, the audio thread completes suspension on its next tick.
         std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
         if (lock.owns_lock()) {
-            m_pendingBackgroundSuspend.store(false, std::memory_order_release);
+            g_pendingBackgroundSuspend.store(false, std::memory_order_release);
             if (m_stream) {
                 ResettingAudioSubsystemGuard guard;
                 // Close AAudio cleanly before Android pauses the process so AudioServer
@@ -145,8 +147,8 @@ void AudioBackend::OnAndroidLifecycleEvent(const SDL_Event& event) {
     }
     if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
         // Lock-free handoff to EnsureAndroidStreamActiveLocked() on the audio thread.
-        m_pendingBackgroundSuspend.store(false, std::memory_order_release);
-        m_pendingForegroundResume.store(true, std::memory_order_release);
+        g_pendingBackgroundSuspend.store(false, std::memory_order_release);
+        g_pendingForegroundResume.store(true, std::memory_order_release);
         m_suspendedForBackground.store(false, std::memory_order_release);
     }
 }
@@ -182,7 +184,7 @@ bool AudioBackend::ResetAudioSubsystemLocked() {
 }
 
 bool AudioBackend::EnsureAndroidStreamActiveLocked() {
-    if (m_pendingBackgroundSuspend.exchange(false, std::memory_order_acq_rel) &&
+    if (g_pendingBackgroundSuspend.exchange(false, std::memory_order_acq_rel) &&
         m_suspendedForBackground.load(std::memory_order_acquire)) {
         if (m_stream) {
             ResettingAudioSubsystemGuard guard;
@@ -195,7 +197,7 @@ bool AudioBackend::EnsureAndroidStreamActiveLocked() {
     if (m_suspendedForBackground.load(std::memory_order_acquire)) {
         return false;
     }
-    if (m_pendingForegroundResume.exchange(false, std::memory_order_acq_rel)) {
+    if (g_pendingForegroundResume.exchange(false, std::memory_order_acq_rel)) {
         m_nextReopenAttemptMs = 0;
         g_nextSubsystemResetAttemptMs = 0;
     }
@@ -235,7 +237,7 @@ bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channel
         m_eventWatchRegistered = SDL_AddEventWatch(&AudioBackend::HandleAndroidLifecycleEvent, this);
     }
     if (m_suspendedForBackground.load(std::memory_order_acquire)) {
-        if (m_pendingBackgroundSuspend.exchange(false, std::memory_order_acq_rel) && m_stream) {
+        if (g_pendingBackgroundSuspend.exchange(false, std::memory_order_acq_rel) && m_stream) {
             ResettingAudioSubsystemGuard guard;
             SDL_DestroyAudioStream(m_stream);
             m_stream = nullptr;
@@ -248,7 +250,7 @@ bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channel
     }
     if (m_initialized && m_sampleRate == sampleRate && m_channels == channels) {
         if (!m_stream || m_needsSubsystemReset.load(std::memory_order_acquire) ||
-            m_pendingForegroundResume.load(std::memory_order_acquire)) {
+            g_pendingForegroundResume.load(std::memory_order_acquire)) {
             EnsureAndroidStreamActiveLocked();
         }
         return true;
@@ -300,8 +302,8 @@ void AudioBackend::Shutdown() {
         m_eventWatchRegistered = false;
     }
     m_suspendedForBackground.store(false, std::memory_order_release);
-    m_pendingBackgroundSuspend.store(false, std::memory_order_release);
-    m_pendingForegroundResume.store(false, std::memory_order_release);
+    g_pendingBackgroundSuspend.store(false, std::memory_order_release);
+    g_pendingForegroundResume.store(false, std::memory_order_release);
     m_needsSubsystemReset.store(false, std::memory_order_release);
     m_nextReopenAttemptMs = 0;
     g_resettingAudioSubsystem.store(false, std::memory_order_release);
