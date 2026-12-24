@@ -99,6 +99,7 @@ void SanitizeAlarmQueue(CpuContext* cpu)
         return;
     }
 
+    const uint32_t queueBase = cpu->gpr[13] - kAlarmQueueOffsetFromR13;
     try {
         const uint32_t head = ::Memory::Read32(queueBase);
         const uint32_t tail = ::Memory::Read32(queueBase + 4u);
