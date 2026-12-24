@@ -27,6 +27,10 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#if defined(__ANDROID__)
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 #include <SDL3/SDL_iostream.h>
 #include <absl/container/flat_hash_map.h>
@@ -35,6 +39,7 @@
 #include <tracy/Tracy.hpp>
 
 namespace aurora::gx {
+void clear_completed_shader_modules();
 void clear_shader_module_cache();
 }
 
@@ -449,9 +454,13 @@ static std::optional<PendingPipeline> take_pending_pipeline(PipelineRef hash) {
 
 static void notify_pipeline_ready(bool queued, uint32_t pipelineCount) {
   createdPipelines += pipelineCount;
-  if (queued && --queuedPipelines == 0 && g_gpuCachePrunePending.exchange(false, std::memory_order_acq_rel)) {
-    // Prune GPU cache entries after fully loading the pipeline cache.
-    webgpu::cache_prune();
+  if (queued && --queuedPipelines == 0) {
+    // Release retained shader-module ASTs once prewarm / background burst drains (#566, #637).
+    gx::clear_completed_shader_modules();
+    if (g_gpuCachePrunePending.exchange(false, std::memory_order_acq_rel)) {
+      // Prune GPU cache entries after fully loading the pipeline cache.
+      webgpu::cache_prune();
+    }
   }
   g_pipelineReadyCv.notify_all();
 }
@@ -1027,9 +1036,18 @@ static void pipeline_worker() {
       if (g_pipelineThreadEnd) {
         break;
       }
-      auto& source = !g_pipelineQueue.empty() ? g_pipelineQueue : g_backgroundPipelineQueue;
+      const bool isBackground = g_pipelineQueue.empty();
+      auto& source = !isBackground ? g_pipelineQueue : g_backgroundPipelineQueue;
       pending = std::move(source.front());
       source.pop_front();
+#if defined(__ANDROID__)
+      thread_local int lastWorkerMode = -1;
+      const int workerMode = isBackground ? 1 : 0;
+      if (lastWorkerMode != workerMode) {
+        lastWorkerMode = workerMode;
+        setpriority(PRIO_PROCESS, 0, isBackground ? 10 : 0);
+      }
+#endif
     }
     auto result = pending.create();
     const auto pipelineCount = result.pipeline_count();
@@ -1173,6 +1191,22 @@ void rebuild_pipeline_cache() {
     }
   }
   std::ranges::sort(known, {}, &KnownPipeline::firstFrameUsed);
+#if defined(__ANDROID__)
+  // Bound Android Beta launch prewarm to mobile RAM budget (matching Classic's 128 / 512 caps)
+  // so long-played caches do not retain thousands of unused pipelines x2 in RAM (#566).
+  size_t prewarmBudget = 128;
+  {
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long pageSize = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && pageSize > 0 &&
+        static_cast<uint64_t>(pages) * static_cast<uint64_t>(pageSize) >= (6ull << 30)) {
+      prewarmBudget = 512;
+    }
+  }
+  if (known.size() > prewarmBudget) {
+    known.resize(prewarmBudget);
+  }
+#endif
   for (const auto& pipeline : known) {
     std::visit(
         [&](const auto& config) {

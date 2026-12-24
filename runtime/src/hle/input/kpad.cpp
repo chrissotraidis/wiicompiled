@@ -682,7 +682,9 @@ std::array<float, 2> ReadClassicLeftStick(uint32_t chan)
 }
 
 #if defined(__ANDROID__)
-kartpad::android::ClassicInputState ReadAndroidClassicInput(uint32_t chan)
+std::array<uint32_t, 4> g_androidUnifiedCarryButtons{};
+
+kartpad::android::ClassicInputState ReadAndroidClassicInput(uint32_t chan, bool forUnified = false)
 {
     using namespace kartpad::android;
     static_assert(aurora::input::kStandardGamepadSouth == kGamepadSouth);
@@ -714,6 +716,7 @@ kartpad::android::ClassicInputState ReadAndroidClassicInput(uint32_t chan)
                      chan, connected ? "connected" : "disconnected");
     }
     if (!connected) {
+        g_androidUnifiedCarryButtons[chan] = 0;
         (void)ApplyControllerAutoAccelerate(chan, 0, false);
         return MapGamepadToClassic(raw);
     }
@@ -732,6 +735,13 @@ kartpad::android::ClassicInputState ReadAndroidClassicInput(uint32_t chan)
     raw.left_trigger = 0; // Trigger presses are part of the remapping above.
     raw.right_trigger = 0;
     auto classic = MapGamepadToClassic(raw);
+    const uint32_t mappedButtons = classic.buttons;
+    if (forUnified) {
+        classic.buttons |= g_androidUnifiedCarryButtons[chan];
+        g_androidUnifiedCarryButtons[chan] = 0;
+    } else {
+        g_androidUnifiedCarryButtons[chan] |= mappedButtons;
+    }
     classic.buttons = ApplyControllerAutoAccelerate(chan, classic.buttons, true);
     return classic;
 }
@@ -1302,7 +1312,7 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
     const bool mobileConnected = false;
 #endif
 #if defined(__ANDROID__)
-    const auto androidInput = ReadAndroidClassicInput(chan);
+    const auto androidInput = ReadAndroidClassicInput(chan, true);
     const bool androidConnected = androidInput.connected;
     const auto touchInput = ReadAndroidTouchInput(chan, kartpad::android::TouchInputReader::UnifiedWpad);
     const bool touchConnected = touchInput.connected;

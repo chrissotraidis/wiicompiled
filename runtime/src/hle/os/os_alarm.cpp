@@ -99,7 +99,6 @@ void SanitizeAlarmQueue(CpuContext* cpu)
         return;
     }
 
-    const uint32_t queueBase = cpu->gpr[13] - kAlarmQueueOffsetFromR13;
     try {
         const uint32_t head = ::Memory::Read32(queueBase);
         const uint32_t tail = ::Memory::Read32(queueBase + 4u);
@@ -281,7 +280,34 @@ extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
     }
 
     const int32_t level = OS__DisableInterrupts_801a65ac();
+    EnsureSda1Base(cpu, true);
     SanitizeAlarmQueue(cpu);
+
+    const uint32_t queueBase = cpu->gpr[13] - kAlarmQueueOffsetFromR13;
+    try {
+        // Unlink alarm first if already queued so re-setting an active alarm cannot create a cycle.
+        uint32_t existing = ::Memory::Read32(queueBase);
+        uint32_t existingSteps = 0;
+        while (existing != 0 && existingSteps++ < 1024) {
+            if (existing == alarm) {
+                const uint32_t existingPrev = ::Memory::Read32(alarm + kAlarmPrevOffset);
+                const uint32_t existingNext = ::Memory::Read32(alarm + kAlarmNextOffset);
+                if (existingPrev != 0) {
+                    ::Memory::Write32(existingPrev + kAlarmNextOffset, existingNext);
+                } else {
+                    ::Memory::Write32(queueBase, existingNext);
+                }
+                if (existingNext != 0) {
+                    ::Memory::Write32(existingNext + kAlarmPrevOffset, existingPrev);
+                } else {
+                    ::Memory::Write32(queueBase + 4u, existingPrev);
+                }
+                break;
+            }
+            existing = ::Memory::Read32(existing + kAlarmNextOffset);
+        }
+    } catch (const ::Memory::AccessViolation&) {
+    }
 
     uint64_t now = 0;
     try {
@@ -306,7 +332,6 @@ extern "C" void OSSetAlarm_HLE_801a0870(CpuContext* ctx)
         return;
     }
 
-    const uint32_t queueBase = cpu->gpr[13] - kAlarmQueueOffsetFromR13;
     try {
         const uint32_t head = ::Memory::Read32(queueBase);
         if (head == 0) {
@@ -408,6 +433,7 @@ extern "C" void OS__SetPeriodicAlarm_801a08e0(CpuContext* ctx)
         return;
     }
 
+    EnsureSda1Base(cpu, true);
     SanitizeAlarmQueue(cpu);
 
     const uint32_t alarm = cpu->gpr[3];

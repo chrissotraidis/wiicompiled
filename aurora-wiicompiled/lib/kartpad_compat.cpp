@@ -20,7 +20,14 @@ bool aurora_get_pipeline_prewarm_progress(uint32_t* remaining, uint32_t* total) 
   }
   return false;
 }
-void aurora_set_pipeline_scene(uint64_t) {}
+namespace aurora::gx {
+void clear_completed_shader_modules();
+}
+
+void aurora_set_pipeline_scene(uint64_t) {
+  // Release completed GX shader-module ASTs between courses/scenes (#566, #637).
+  aurora::gx::clear_completed_shader_modules();
+}
 
 #if defined(__ANDROID__)
 extern "C" void KartPadAndroidLogMetric(const char*, const char*, ...);

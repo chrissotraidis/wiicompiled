@@ -1034,10 +1034,20 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
 
   {
     wgpu::Limits supportedLimits{};
+    wgpu::CompatibilityModeLimits supportedCompatLimits{};
+    supportedLimits.nextInChain = &supportedCompatLimits;
     g_adapter.GetLimits(&supportedLimits);
+    const uint32_t maxVertexStorage =
+        supportedCompatLimits.maxStorageBuffersInVertexStage == WGPU_LIMIT_U32_UNDEFINED
+            ? 2u
+            : std::min<uint32_t>(2u, supportedCompatLimits.maxStorageBuffersInVertexStage);
+    const uint32_t maxFragmentStorage =
+        supportedCompatLimits.maxStorageBuffersInFragmentStage == WGPU_LIMIT_U32_UNDEFINED
+            ? 2u
+            : std::min<uint32_t>(2u, supportedCompatLimits.maxStorageBuffersInFragmentStage);
     wgpu::CompatibilityModeLimits compatibilityModeLimits{wgpu::CompatibilityModeLimits::Init{
-        .maxStorageBuffersInVertexStage = 2,
-        .maxStorageBuffersInFragmentStage = 2,
+        .maxStorageBuffersInVertexStage = maxVertexStorage,
+        .maxStorageBuffersInFragmentStage = maxFragmentStorage,
     }};
     g_maxTextureDimension2D = supportedLimits.maxTextureDimension2D;
     const wgpu::Limits requiredLimits{

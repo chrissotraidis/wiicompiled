@@ -750,7 +750,10 @@ static int32_t SslWrite(SslSession& ssl, const uint8_t* data, uint32_t size) {
         return handshakeResult;
     }
     if (ssl.plaintextWfc) {
-        const ssize_t sent = send(ssl.native, data, size, MSG_NOSIGNAL);
+        ssize_t sent = 0;
+        do {
+            sent = send(ssl.native, data, size, MSG_NOSIGNAL);
+        } while (sent < 0 && errno == EINTR);
         if (sent > 0) {
             return static_cast<int32_t>(sent);
         }
@@ -770,7 +773,10 @@ static int32_t SslRead(SslSession& ssl, uint8_t* out, uint32_t size) {
         return handshakeResult;
     }
     if (ssl.plaintextWfc) {
-        const ssize_t received = recv(ssl.native, out, size, 0);
+        ssize_t received = 0;
+        do {
+            received = recv(ssl.native, out, size, 0);
+        } while (received < 0 && errno == EINTR);
         if (received > 0) {
             return static_cast<int32_t>(received);
         }

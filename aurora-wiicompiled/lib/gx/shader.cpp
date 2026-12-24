@@ -10,6 +10,7 @@
 #include <dolphin/gx/GXEnum.h>
 
 #include <absl/container/flat_hash_set.h>
+#include <chrono>
 #include <mutex>
 #include <string_view>
 #include <utility>
@@ -2321,7 +2322,27 @@ fn fs_main(in: VertexOutput) -> {10} {{{6}{5}{11}
 namespace {
 std::mutex shaderModuleMutex;
 std::unordered_map<std::string, std::shared_future<wgpu::ShaderModule>> shaderModules;
+// Cap retained WGSL/Tint AST modules during active pipeline bursts (race starts,
+// leaderboards, prewarm) and clear completed entries on prewarm drain / scene changes
+// so Android Beta does not retain multi-GB shader ASTs across courses (#566, #614, #637).
+constexpr size_t kShaderModuleCacheLimit = 32;
+
+void evict_completed_shader_modules_locked() {
+  for (auto it = shaderModules.begin(); it != shaderModules.end();) {
+    if (it->second.valid() &&
+        it->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      it = shaderModules.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
 } // namespace
+
+void clear_completed_shader_modules() {
+  std::lock_guard lock(shaderModuleMutex);
+  evict_completed_shader_modules_locked();
+}
 
 void clear_shader_module_cache() {
   // Pipeline workers are joined before the device's modules are released.
@@ -2352,6 +2373,9 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTar
     if (it != shaderModules.end()) {
       shared = it->second;
     } else {
+      if (shaderModules.size() >= kShaderModuleCacheLimit) {
+        evict_completed_shader_modules_locked();
+      }
       shared = promise.get_future().share();
       shaderModules.emplace(key, shared);
       create = true;

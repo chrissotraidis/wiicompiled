@@ -224,7 +224,8 @@ int32_t HandleIpTopIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t 
         } else {
             result = SocketResult(ret, false);
         }
-        if (cmd == IOCTL_SO_CONNECT && result == 0) {
+        if (cmd == IOCTL_SO_CONNECT &&
+            (result == 0 || result == -SO_EINPROGRESS || result == -SO_EISCONN)) {
             s->peerPort = requestedPort;
             s->peerAddr = addr;
             s->hasPeerAddr = true;
