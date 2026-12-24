@@ -1071,7 +1071,7 @@ extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t co
     }
     if (WiiRemoteInput::IsRemoteChannel(chan)) {
         WiiRemoteInput::KpadSample sample;
-        const bool have = WiiRemoteInput::ReadKpadSample(chan, sample);
+        const bool have = ReadSample(chan, sample);
         try {
             return WriteStatus(chan, statusPtr, have ? &sample : nullptr);
         } catch (const Memory::AccessViolation&) { return 0; }
@@ -1151,18 +1151,20 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
         std::fprintf(stderr, "[input] KPADGetUnifiedWpadStatus active: chan=%u count=%u\n", chan, count);
         logged = true;
     }
-    if (chan >= g_previousButtons.size() || statusPtr == 0 || count == 0 ||
-        (chan != 0 && !g_keyboardConnected[chan].load(std::memory_order_acquire))) {
+    if (chan >= g_previousButtons.size() || statusPtr == 0 || count == 0) {
         return 0;
     }
     if (WiiRemoteInput::IsRemoteChannel(chan)) {
         WiiRemoteInput::KpadSample sample;
-        const bool have = WiiRemoteInput::ReadKpadSample(chan, sample);
+        const bool have = ReadSample(chan, sample);
         try {
             for (uint32_t i = 0; i < std::min(count, 16u); ++i)
                 WriteUnifiedStatus(statusPtr + i * kUnifiedSize, have ? &sample : nullptr);
         } catch (const Memory::AccessViolation&) { return 0; }
         return have ? 1 : 0;
+    }
+    if (chan != 0 && !g_keyboardConnected[chan].load(std::memory_order_acquire)) {
+        return 0;
     }
     EnsureKeyboardWatch();
     KeyboardClassicState mappedPending;

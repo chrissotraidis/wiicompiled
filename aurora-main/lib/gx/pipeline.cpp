@@ -52,12 +52,27 @@ std::shared_ptr<CachedShaderModule> acquire_shader_module(const ShaderConfig& co
     }
   }
 
+  struct CompileFinishGuard {
+    std::shared_ptr<CachedShaderModule>& entry;
+    bool committed = false;
+    ~CompileFinishGuard() {
+      if (!committed) {
+        {
+          std::lock_guard lock{sShaderModuleCacheMutex};
+          entry->compiling = false;
+        }
+        entry->ready.notify_all();
+      }
+    }
+  } finishGuard{entry};
+
   auto module = build_shader(config);
   {
     std::lock_guard lock{sShaderModuleCacheMutex};
     entry->module = std::move(module);
     entry->compiling = false;
   }
+  finishGuard.committed = true;
   entry->ready.notify_all();
   return entry;
 }

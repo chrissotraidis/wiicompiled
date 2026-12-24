@@ -259,6 +259,7 @@ int32_t TranslateSocketError(int err, bool isReadWrite) {
     case EADDRINUSE:
         return -SO_EADDRINUSE;
     case ECONNRESET:
+    case EPIPE:
         return -SO_ECONNRESET;
     case EISCONN:
         return -SO_EISCONN;

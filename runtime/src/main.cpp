@@ -1585,6 +1585,9 @@ int RuntimeMain(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+#if !defined(_WIN32)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 #if defined(__APPLE__)
     if (!KartPadMacShellPrepareGameData()) return 0;
     KartPadMacShellInstall();
