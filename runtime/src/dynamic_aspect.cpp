@@ -20,6 +20,7 @@ int g_aspectMode = 0;
 std::atomic_bool g_requestedForceAspect169{false};
 uint32_t g_lastEggWidth43 = 0;
 uint32_t g_lastEggWidth169 = 0;
+int g_lastEggWidescreen = -1;
 
 // EGG::Screen's static canvas records (PAL). See gx_dynamic_aspect.h for the
 // record layout and the anamorphic presentation model.
@@ -35,6 +36,7 @@ constexpr uint32_t kEggScreenAspectHandler = 0x8023E53Cu;
 constexpr uint32_t kMkwUpdateAllScreens = 0x805653D0u;
 constexpr uint32_t kMkwGfxDrawList = 0x809C1830u;
 constexpr uint32_t kSystemManagerInstance = 0x80386000u;
+constexpr uint32_t kSystemManagerIsWideOffset = 0x58u;
 
 // The draw list is an nw4r::ut::List: +0x00 head, +0x04 tail, +0x08 u16 count,
 // +0x0A u16 link offset, with next = *(node + linkOffset + 4) (List_GetNext,
@@ -127,29 +129,44 @@ void WriteEggScreenRecord(uint32_t recordAddr, uint32_t width) {
     Memory::WriteFloat32(recordAddr + 0x08u, 1.0f);
 }
 
-void ApplyEggScreenRecords(uint32_t surfaceWidth, uint32_t surfaceHeight) {
+void ApplyEggScreenRecords(uint32_t surfaceWidth, uint32_t surfaceHeight, bool widescreen) {
     using namespace MkwDynamicAspect;
     const uint32_t width43 =
-        g_widescreenConfigured ? EggRecordWidth(kEggRecordWidth43, surfaceWidth, surfaceHeight)
-                               : kEggRecordWidth43;
+        widescreen ? EggRecordWidth(kEggRecordWidth43, surfaceWidth, surfaceHeight)
+                   : kEggRecordWidth43;
     const uint32_t width169 =
-        g_widescreenConfigured ? EggRecordWidth(kEggRecordWidth169, surfaceWidth, surfaceHeight)
-                               : kEggRecordWidth169;
+        widescreen ? EggRecordWidth(kEggRecordWidth169, surfaceWidth, surfaceHeight)
+                   : kEggRecordWidth169;
     WriteEggScreenRecord(kEggScreenRecord43, width43);
     WriteEggScreenRecord(kEggScreenRecord169, width169);
     Memory::WriteFloat32(kEggScreenProjScaleX, 1.0f);
     Memory::WriteFloat32(kEggScreenProjScaleY,
-                         g_widescreenConfigured
+                         widescreen
                              ? VerticalExpansion(surfaceWidth, surfaceHeight)
                              : 1.0f);
+    // Sync SystemManager->mIsWide (+0x58) so kMkwUpdateAllScreens switches EGG::Screen TV mode
+    // (record 4:3 vs 16:9) live when toggling 4:3 <-> 16:9 / Fill Screen mid-session (#625).
+    const uint32_t systemManager = Memory::Read32(kSystemManagerInstance);
+    const uint32_t desiredWide = widescreen ? 1u : 0u;
+    bool tvModeChanged = false;
+    if (systemManager != 0 &&
+        Memory::Contains(systemManager + kSystemManagerIsWideOffset, 4u)) {
+        if (Memory::Read32(systemManager + kSystemManagerIsWideOffset) != desiredWide) {
+            Memory::Write32(systemManager + kSystemManagerIsWideOffset, desiredWide);
+            tvModeChanged = true;
+        }
+    }
     AssertOffscreenScreenBypass();
-    if (width43 == g_lastEggWidth43 && width169 == g_lastEggWidth169) {
+    const int widescreenState = widescreen ? 1 : 0;
+    if (!tvModeChanged && width43 == g_lastEggWidth43 && width169 == g_lastEggWidth169 &&
+        widescreenState == g_lastEggWidescreen) {
         return;
     }
     g_lastEggWidth43 = width43;
     g_lastEggWidth169 = width169;
+    g_lastEggWidescreen = widescreenState;
     CpuContext callbackCpu = GetPersistentCpuContext();
-    if (Memory::Read32(kSystemManagerInstance) != 0 && Memory::Read32(kMkwGfxDrawList) != 0) {
+    if (systemManager != 0 && Memory::Read32(kMkwGfxDrawList) != 0) {
         InvokeIndirectCpu(kMkwUpdateAllScreens, &callbackCpu);
         return;
     }
@@ -179,15 +196,15 @@ void UpdateMkwDynamicAspectSurface(uint32_t surfaceWidth, uint32_t surfaceHeight
     if (aspectMode == 2) {
         AuroraSetViewportPolicy(AURORA_VIEWPORT_STRETCH);
         VIUnlockAspectRatio();
-        ApplyEggScreenRecords(surfaceWidth, surfaceHeight);
+        ApplyEggScreenRecords(surfaceWidth, surfaceHeight, /*widescreen=*/true);
     } else if (aspectMode == 1) {
         AuroraSetViewportPolicy(AURORA_VIEWPORT_FIT);
         VILockAspectRatio(16, 9);
-        ApplyEggScreenRecords(16, 9);
+        ApplyEggScreenRecords(16, 9, /*widescreen=*/true);
     } else {
         AuroraSetViewportPolicy(AURORA_VIEWPORT_FIT);
         VILockAspectRatio(4, 3);
-        ApplyEggScreenRecords(4, 3);
+        ApplyEggScreenRecords(4, 3, /*widescreen=*/false);
     }
 }
 
@@ -211,5 +228,6 @@ void ConfigureMkwMobileAspectMode(int aspectMode, uint32_t surfaceWidth,
     g_dynamicAspectRatioEnabled = g_aspectMode == 2;
     g_lastEggWidth43 = 0;
     g_lastEggWidth169 = 0;
+    g_lastEggWidescreen = -1;
     UpdateMkwDynamicAspectSurface(surfaceWidth, surfaceHeight);
 }
