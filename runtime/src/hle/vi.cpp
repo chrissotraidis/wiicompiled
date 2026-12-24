@@ -544,6 +544,9 @@ void VI_HLE_ProcessRetracesDeferred(int maxToProcess) {
     OS_HLE_EndDeferredGuestCallbacks();
 }
 
+// Defined in hle/os/os_sleep.cpp.
+bool OS_HLE_NextSleepTimerDeadline(std::chrono::steady_clock::time_point* deadline);
+
 void VI_HLE_WaitForNextRetracePoll() {
     Clock::time_point retraceDeadline;
     {
@@ -560,6 +563,16 @@ void VI_HLE_WaitForNextRetracePoll() {
     // deadline is farther away. The high-resolution wait removes the 1 ms
     // scheduler overshoot when retrace is the next event.
     const bool retraceIsNext = retraceDeadline <= now + 1ms;
+    if (!retraceIsNext) {
+        // A thread parked in OSSleepTicks may be due before the 1 ms slice ends. Online, the game's
+        // main loop sleeps for half a millisecond every frame so its network threads can run; with
+        // nothing else runnable that sleep lasted a whole slice or more (KartPad #554).
+        Clock::time_point sleeper;
+        if (OS_HLE_NextSleepTimerDeadline(&sleeper) && sleeper < now + 1ms) {
+            SleepPreciselyUntil(sleeper);
+            return;
+        }
+    }
     SleepPreciselyUntil(retraceIsNext ? retraceDeadline : now + 1ms, retraceIsNext,
                         kFinalSpinWindow);
 }
