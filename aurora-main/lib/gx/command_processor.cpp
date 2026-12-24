@@ -1067,6 +1067,7 @@ static void handle_bp(u32 value, bool bigEndian) {
     const u32 fogFunc = bp_get(value, 3, 21);
     const u32 fogProj = bp_get(value, 1, 20);
     GXFogType fogType = static_cast<GXFogType>(fogFunc | (fogProj << 3));
+    const bool fogTypeChanged = g_gxState.fog.type != fogType;
     g_gxState.fog.type = fogType;
     // Decode C parameter (same partial float encoding as A)
     u32 c_mant = bp_get(value, 11, 0);
@@ -1074,7 +1075,11 @@ static void handle_bp(u32 value, bool bigEndian) {
     u32 c_sign = bp_get(value, 1, 19);
     u32 c_bits = (c_sign << 31) | (c_exp << 23) | (c_mant << 12);
     std::memcpy(&g_gxState.fog.c, &c_bits, sizeof(g_gxState.fog.c));
-    mark_pipeline_state_dirty();
+    if (fogTypeChanged) {
+      mark_pipeline_state_dirty();
+    } else {
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1447,14 +1452,22 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
   // Matrix index A (0x30)
   case 0x30: {
     g_gxState.currentPnMtx = bp_get(value, 6, 0) / 3;
+    bool texMtxChanged = false;
     for (u32 i = 0; i < 4 && i < MaxTexCoord; i++) {
       auto texMtx = static_cast<GXTexMtx>(bp_get(value, 6, 6 + i * 6));
       assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
-      g_gxState.tcgs[i].mtx = texMtx;
+      if (g_gxState.tcgs[i].mtx != texMtx) {
+        g_gxState.tcgs[i].mtx = texMtx;
+        texMtxChanged = true;
+      }
     }
     // Same matrix indices as XF 0x18, written from a different bank.
     g_gxState.invalidateXfReg(0x18);
-    mark_pipeline_state_dirty();
+    if (texMtxChanged) {
+      mark_pipeline_state_dirty();
+    } else {
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1603,8 +1616,9 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
         // XF vertex specs (numColors, numNormals, numTexCoords) - informational
         break;
       case 0x09:
-        // numChans
+        // numChans (also written via BP 0x00 genMode)
         g_gxState.numChans = val;
+        g_gxState.bpRegCache[0x00] |= 0xFF000000u;
         g_gxState.stateDirty = true;
         break;
       case 0x0A:
@@ -1671,20 +1685,39 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
       case 0x18: {
         // Matrix index A: PnMtx + TexCoord0-3 matrix indices
         g_gxState.currentPnMtx = bp_get(val, 6, 0) / 3;
+        bool texMtxChanged = false;
         for (u32 i = 0; i < 4 && i < MaxTexCoord; i++) {
           auto texMtx = static_cast<GXTexMtx>(bp_get(val, 6, 6 + i * 6));
           assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
-          g_gxState.tcgs[i].mtx = texMtx;
+          if (g_gxState.tcgs[i].mtx != texMtx) {
+            g_gxState.tcgs[i].mtx = texMtx;
+            texMtxChanged = true;
+          }
         }
-        mark_pipeline_state_dirty();
+        s_cpRegisterCacheValid[0x30] = false;
+        if (texMtxChanged) {
+          mark_pipeline_state_dirty();
+        } else {
+          g_gxState.stateDirty = true;
+        }
         break;
       }
       case 0x19: {
         // Matrix index B: TexCoord4-7 matrix indices
+        bool texMtxChanged = false;
         for (u32 i = 0; i < 4 && (i + 4) < MaxTexCoord; i++) {
-          g_gxState.tcgs[i + 4].mtx = static_cast<GXTexMtx>(bp_get(val, 6, i * 6));
+          auto texMtx = static_cast<GXTexMtx>(bp_get(val, 6, i * 6));
+          if (g_gxState.tcgs[i + 4].mtx != texMtx) {
+            g_gxState.tcgs[i + 4].mtx = texMtx;
+            texMtxChanged = true;
+          }
         }
-        mark_pipeline_state_dirty();
+        s_cpRegisterCacheValid[0x40] = false;
+        if (texMtxChanged) {
+          mark_pipeline_state_dirty();
+        } else {
+          g_gxState.stateDirty = true;
+        }
         break;
       }
       case 0x1A:
@@ -1717,8 +1750,9 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
         break;
       }
       case 0x3F:
-        // numTexGens
+        // numTexGens (also written via BP 0x00 genMode)
         g_gxState.numTexGens = val;
+        g_gxState.bpRegCache[0x00] |= 0xFF000000u;
         mark_pipeline_state_dirty();
         break;
       default:
@@ -2272,7 +2306,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
     auto& array = g_gxState.arrays[i];
     if (array.cachedRange.size > 0) {
       ranges.vaRanges[i - GX_VA_POS] = array.cachedRange;
-    } else {
+    } else if (array.data != nullptr && array.size > 0) {
       const auto range = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
       ranges.vaRanges[i - GX_VA_POS] = range;
       array.cachedRange = range;
@@ -2319,6 +2353,10 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
   } else if (prim == GX_POINTS) {
     instanceCount = vtxCount;
   }
+  const u32 drawDstAlpha =
+      (pipelineState.dstAlpha != UINT32_MAX && g_gxState.alphaUpdate && render_target_has_alpha(g_gxState.pixelFmt))
+          ? g_gxState.dstAlpha
+          : UINT32_MAX;
   gfx::push_draw_command(DrawData{
       .pipeline = pipeline,
       .vertRange = vertRange,
@@ -2330,7 +2368,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
       .instanceCount = instanceCount,
       .expandedPrimitive = prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS,
       .bindGroups = bindGroups,
-      .dstAlpha = pipelineState.dstAlpha,
+      .dstAlpha = drawDstAlpha,
   });
   g_gxState.stateDirty = false;
 }
@@ -2402,12 +2440,17 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
     auto& array = g_gxState.arrays[attrIdx];
     const auto newData = reinterpret_cast<void*>(arrayAddr);
     if (array.data != newData || array.size != arraySize || array.le != le) {
+      const bool leChanged = array.le != le;
       array.data = newData;
       array.size = arraySize;
       array.le = le;
       // Only drop the cached upload when the backing array actually changes.
       array.cachedRange = {};
-      mark_pipeline_state_dirty();
+      if (leChanged) {
+        mark_pipeline_state_dirty();
+      } else {
+        g_gxState.stateDirty = true;
+      }
     }
   } else if (subCmd == GX_LOAD_AURORA_TEXOBJ) {
     CHECK(pos + 34 <= size, "GX_LOAD_AURORA_TEXOBJ read overrun");

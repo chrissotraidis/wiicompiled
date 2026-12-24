@@ -136,7 +136,7 @@ void RecomputeAnyBoundLocked() {
 std::string ConfigKey(uint32_t port, size_t control) {
     std::string key = "expr_" + std::to_string(port + 1) + "_";
     for (const char* c = kControls[control].dolphinName; *c != '\0'; ++c) {
-        key += (*c == '/' || *c == '-') ? '_' : static_cast<char>(std::tolower(*c));
+        key += (*c == '/' || *c == '-') ? '_' : static_cast<char>(std::tolower(static_cast<unsigned char>(*c)));
     }
     return key;
 }

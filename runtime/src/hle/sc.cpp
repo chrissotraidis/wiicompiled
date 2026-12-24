@@ -18,7 +18,11 @@ namespace {
 uint32_t LookupProductRegion(uint32_t table, uint32_t stride, uint32_t count,
                              const std::string& value) {
     for (uint32_t index = 0; index < count; ++index) {
-        const uint32_t entry = table + index * stride;
+        const uint64_t offset = static_cast<uint64_t>(index) * stride;
+        if (offset > 0xFFFFFFFFull - table) {
+            break;
+        }
+        const uint32_t entry = table + static_cast<uint32_t>(offset);
         if (!Memory::Contains(entry, stride)) {
             break;
         }
@@ -135,7 +139,7 @@ extern "C" uint32_t OS__CheckInstall(uint32_t requiredBlocks, uint32_t titleIdHi
 {
     RT_LOGF(RT_TAG_HLE, "OS__CheckInstall(blocks=%u, 0x%08X%08X) -> success (stubbed)\n",
             requiredBlocks, titleIdHi, titleIdLo);
-    if (outFlagsPtr != 0) {
+    if (outFlagsPtr != 0 && Memory::Contains(outFlagsPtr, 4)) {
         Memory::Write32(outFlagsPtr, 0x3); // has data + has update = fully installed
     }
     return 0; // Success

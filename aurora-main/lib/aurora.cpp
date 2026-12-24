@@ -65,6 +65,7 @@ namespace {
 Module Log("aurora");
 
 std::atomic<uint32_t> g_captureFrame{UINT32_MAX};
+std::mutex g_captureOutputMutex;
 std::string g_captureOutputPath;
 
 using PresentClock = std::chrono::steady_clock;
@@ -93,39 +94,45 @@ void wait_until_precise(PresentClock::time_point deadline) noexcept {
     return;
   }
 
-  const auto timerDeadline = deadline - now > kSpinWindow ? deadline - kSpinWindow : deadline;
+  if (deadline - now > kSpinWindow) {
+    const auto timerDeadline = deadline - kSpinWindow;
 #if defined(_WIN32)
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
-  struct HighResolutionTimer {
-    HANDLE handle = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                             TIMER_MODIFY_STATE | SYNCHRONIZE);
-    ~HighResolutionTimer() {
-      if (handle != nullptr) {
-        ::CloseHandle(handle);
+    struct HighResolutionTimer {
+      HANDLE handle = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                               TIMER_MODIFY_STATE | SYNCHRONIZE);
+      ~HighResolutionTimer() {
+        if (handle != nullptr) {
+          ::CloseHandle(handle);
+        }
       }
-    }
-  };
-  static thread_local HighResolutionTimer timer;
-  if (timer.handle != nullptr && timerDeadline > now) {
-    const auto remaining100ns =
-        std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(
-            timerDeadline - now);
-    LARGE_INTEGER due{};
-    due.QuadPart = -std::max<int64_t>(remaining100ns.count(), 1);
-    if (::SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0) != FALSE) {
-      ::WaitForSingleObject(timer.handle, INFINITE);
-    }
-  } else
+    };
+    static thread_local HighResolutionTimer timer;
+    if (timer.handle != nullptr && timerDeadline > now) {
+      const auto remaining100ns =
+          std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(
+              timerDeadline - now);
+      LARGE_INTEGER due{};
+      due.QuadPart = -std::max<int64_t>(remaining100ns.count(), 1);
+      if (::SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0) != FALSE) {
+        ::WaitForSingleObject(timer.handle, INFINITE);
+      }
+    } else
 #endif
-  {
-    std::this_thread::sleep_until(timerDeadline);
+    {
+      std::this_thread::sleep_until(timerDeadline);
+    }
   }
 
   while (PresentClock::now() < deadline) {
 #if defined(_WIN32)
     YieldProcessor();
+#elif defined(__aarch64__) || defined(__arm64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
 #else
     std::this_thread::yield();
 #endif
@@ -570,7 +577,10 @@ std::optional<PendingFrameCapture> encode_frame_capture(const wgpu::CommandEncod
       .bytesPerRow = bytesPerRow,
       .bufferSize = bufferSize,
       .bgra = bgra,
-      .path = g_captureOutputPath,
+      .path = [] {
+        std::lock_guard lock(g_captureOutputMutex);
+        return g_captureOutputPath;
+      }(),
   };
 }
 
@@ -1893,7 +1903,11 @@ void aurora_get_present_timing(AuroraPresentTiming* timing) {
 }
 void aurora_set_frame_interpolation_fps(uint32_t targetFps) {
 #ifdef AURORA_ENABLE_GX
+  const bool wasInterpolating = aurora::gx::frame_interpolation_fps() != 0;
   aurora::gx::set_frame_interpolation_fps(targetFps);
+  if (wasInterpolating != (aurora::gx::frame_interpolation_fps() != 0)) {
+    aurora::request_surface_reconfigure();
+  }
 #else
   (void)targetFps;
 #endif
@@ -1906,7 +1920,10 @@ uint32_t aurora_get_frame_interpolation_fps() {
 #endif
 }
 void aurora_request_frame_capture(uint32_t frame, const char* outputPath) {
-  aurora::g_captureOutputPath = outputPath != nullptr ? outputPath : "frame_capture.bmp";
+  {
+    std::lock_guard lock(aurora::g_captureOutputMutex);
+    aurora::g_captureOutputPath = outputPath != nullptr ? outputPath : "frame_capture.bmp";
+  }
   aurora::g_captureFrame.store(frame, std::memory_order_release);
 }
 bool aurora_flush_efb_copies_to_ram() {

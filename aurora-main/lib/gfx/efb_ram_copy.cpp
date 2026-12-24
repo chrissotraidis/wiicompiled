@@ -448,20 +448,23 @@ void after_submit() noexcept {
     uint64_t bufferSize;
     uint64_t generation;
   };
-  std::vector<PendingMap> pendingMaps;
+  constexpr size_t kPendingMapCapacity = 32;
+  std::array<PendingMap, kPendingMapCapacity> pendingMaps{};
+  size_t pendingCount = 0;
   {
     std::lock_guard lock{g_asyncMutex};
     for (auto& [dest, slot] : g_asyncSlots) {
-      if (slot.state != AsyncState::CopySubmitted) {
+      if (slot.state != AsyncState::CopySubmitted || pendingCount >= pendingMaps.size()) {
         continue;
       }
       slot.state = AsyncState::MapPending;
       ++g_asyncMapsInFlight;
-      pendingMaps.push_back({dest, slot.buffer, slot.bufferSize, g_asyncGeneration});
+      pendingMaps[pendingCount++] = {dest, slot.buffer, slot.bufferSize, g_asyncGeneration};
     }
   }
 
-  for (const auto& pending : pendingMaps) {
+  for (size_t i = 0; i < pendingCount; ++i) {
+    const auto& pending = pendingMaps[i];
     pending.buffer.MapAsync(wgpu::MapMode::Read, 0, pending.bufferSize, wgpu::CallbackMode::AllowSpontaneous,
                             [dest = pending.dest, generation = pending.generation](wgpu::MapAsyncStatus status,
                                                                                  wgpu::StringView message) {

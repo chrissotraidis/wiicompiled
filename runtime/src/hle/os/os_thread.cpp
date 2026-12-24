@@ -129,6 +129,7 @@ void InsertThreadIntoQueueByPriority(uint32_t queuePtr, uint32_t threadPtr, int3
 
 uint32_t SetThreadEffectivePriority(uint32_t threadPtr, int32_t priority)
 {
+    priority = std::clamp(priority, 0, 31);
     const uint16_t state = ::Memory::Read16(threadPtr + kThreadStateOffset);
     if (state == 3u) {
         return 0;
@@ -366,30 +367,33 @@ extern "C" void OSCreateThread_HLE_801a9e84(CpuContext* ctx)
 
         // Add to global thread list (matching original SDK logic exactly)
         const int32_t irqState = OS__DisableInterrupts_801a65ac();
-        
-        // Read thread list tail (last added thread)
-        const uint32_t tailThread = ::Memory::Read32(kThreadListTailAddr);
-        
-        // The new thread becomes the head if the queue is empty.
-        uint32_t newHead = threadPtr;
-        
-        if (tailThread != 0) {
-            // There's an existing tail - link it to the new thread
-            ::Memory::Write32(tailThread + 0x2FCu, threadPtr);  // tail->next = new
-            // Keep existing head
-            newHead = ::Memory::Read32(kThreadListHeadAddr);
+        try {
+            // Read thread list tail (last added thread)
+            const uint32_t tailThread = ::Memory::Read32(kThreadListTailAddr);
+            
+            // The new thread becomes the head if the queue is empty.
+            uint32_t newHead = threadPtr;
+            
+            if (tailThread != 0) {
+                // There's an existing tail - link it to the new thread
+                ::Memory::Write32(tailThread + 0x2FCu, threadPtr);  // tail->next = new
+                // Keep existing head
+                newHead = ::Memory::Read32(kThreadListHeadAddr);
+            }
+            
+            // Update thread list head
+            ::Memory::Write32(kThreadListHeadAddr, newHead);
+            
+            // Link new thread into list
+            ::Memory::Write32(threadPtr + 0x300u, tailThread);  // new->prev = old tail
+            ::Memory::Write32(threadPtr + 0x2FCu, 0);           // new->next = 0
+            
+            // New thread becomes the tail
+            ::Memory::Write32(kThreadListTailAddr, threadPtr);
+        } catch (...) {
+            OS__RestoreInterrupts_801a65d4(irqState);
+            throw;
         }
-        
-        // Update thread list head
-        ::Memory::Write32(kThreadListHeadAddr, newHead);
-        
-        // Link new thread into list
-        ::Memory::Write32(threadPtr + 0x300u, tailThread);  // new->prev = old tail
-        ::Memory::Write32(threadPtr + 0x2FCu, 0);           // new->next = 0
-        
-        // New thread becomes the tail
-        ::Memory::Write32(kThreadListTailAddr, threadPtr);
-        
         OS__RestoreInterrupts_801a65d4(irqState);
         
         cpu->gpr[3] = 1; // Return success
@@ -443,6 +447,8 @@ extern "C" void OSCancelThread_HLE_801aa1d4(CpuContext* ctx)
             return;
         }
 
+        const uint32_t waitingMutex = ::Memory::Read32(threadPtr + kThreadMutexOffset);
+
         if (state == kThreadStateReady) {
             const int32_t suspend = static_cast<int32_t>(::Memory::Read32(threadPtr + kThreadSuspendOffset));
             if (suspend < 1) {
@@ -452,6 +458,13 @@ extern "C" void OSCancelThread_HLE_801aa1d4(CpuContext* ctx)
             ::Memory::Write32(kSchedulerReschedCounterAddr, 1);
         } else if (state == kThreadStateWaiting) {
             RemoveThreadFromQueue(threadPtr);
+        }
+
+        CancelSleepTimer(threadPtr);
+        ClearOutstandingPark(threadPtr);
+        ::Memory::Write32(threadPtr + kThreadMutexOffset, 0);
+        if (state == kThreadStateWaiting && waitingMutex != 0) {
+            PropagateMutexOwnerPriority(waitingMutex);
         }
 
         TerminateThreadCommon(cpu, threadPtr, false, 0);
@@ -486,7 +499,7 @@ extern "C" void OSJoinThread_HLE_801aa3ac(CpuContext* ctx)
         uint16_t state = ::Memory::Read16(threadPtr + kThreadStateOffset);
         const uint32_t joinHead = ::Memory::Read32(threadPtr + kThreadJoinQueueOffset);
 
-        if ((attributes & 1u) == 0 && state != kThreadStateMoribund && joinHead == 0) {
+        if ((attributes & 1u) == 0 && state != 0 && state != kThreadStateMoribund && joinHead == 0) {
             cpu->gpr[3] = threadPtr + kThreadJoinQueueOffset;
             OSSleepThread_HLE_801aa9b8(cpu);
             state = ::Memory::Read16(threadPtr + kThreadStateOffset);

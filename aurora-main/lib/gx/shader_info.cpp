@@ -56,12 +56,14 @@ Fog fog_uniform() {
 
   const u32 rangeBase = g_gxState.fogRange[0];
   const bool rangeEnabled = (rangeBase & (1u << 10)) != 0;
-  float rangeWidth = std::abs(g_gxState.xfViewport[0]) * 2.0f;
-  if (rangeWidth <= 0.0f) {
-    rangeWidth = 1.0f;
+  float logicalWidth = std::abs(g_gxState.xfViewport[0]) * 2.0f;
+  if (logicalWidth <= 0.0f) {
+    logicalWidth = 1.0f;
   }
+  const float renderWidth = std::abs(g_gxState.renderViewport.width);
+  const float rangeWidth = renderWidth > 0.0f ? renderWidth : logicalWidth;
   const int rangeCenter = static_cast<int>(rangeBase & 0x3ffu) - 342;
-  const float screenSpaceCenter = rangeEnabled ? ((static_cast<float>(rangeCenter) / rangeWidth) * 2.0f) - 1.0f
+  const float screenSpaceCenter = rangeEnabled ? ((static_cast<float>(rangeCenter) / logicalWidth) * 2.0f) - 1.0f
                                                : 0.0f;
   fog.rangeBase = {screenSpaceCenter, rangeEnabled ? rangeWidth : 1.0f, 0.0f, 0.0f};
 
@@ -410,9 +412,11 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
       continue;
     }
     const auto& tcg = config.tcgs[i];
-    if (config.dualTexEnabled && tcg.postMtx != GX_PTIDENTITY) {
-      u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
-      info.usesPTTexMtx.set(postMtxIdx);
+    if (config.dualTexEnabled && tcg.postMtx >= GX_PTTEXMTX0 && tcg.postMtx != GX_PTIDENTITY) {
+      const u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
+      if (postMtxIdx < MaxPTTexMtx) {
+        info.usesPTTexMtx.set(postMtxIdx);
+      }
     }
   }
   if (info.usesPTTexMtx.any())

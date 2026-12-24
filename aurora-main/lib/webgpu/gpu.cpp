@@ -870,6 +870,7 @@ void serialize_pipeline_caches() noexcept {
 void shutdown() {
   serialize_pipeline_caches();
   g_initialized.store(false, std::memory_order_release);
+  clear_present_source_override();
   g_CopyBindGroupLayout = {};
   g_CopyPipeline = {};
   g_CopyBindGroup = {};
@@ -881,6 +882,7 @@ void shutdown() {
   g_device = {};
   g_adapter = {};
   g_instance = {};
+  g_deviceLost.store(false, std::memory_order_release);
 
   cache_shutdown();
 }
@@ -979,7 +981,11 @@ void resize_swapchain(uint32_t width, uint32_t height, uint32_t native_width, ui
     return;
   }
   g_frameBuffer = create_render_texture(render_width, render_height, true);
-  g_frameBufferResolved = create_render_texture(render_width, render_height, false);
+  if (g_graphicsConfig.msaaSamples > 1) {
+    g_frameBufferResolved = create_render_texture(render_width, render_height, false);
+  } else {
+    g_frameBufferResolved = {};
+  }
   g_depthBuffer = create_depth_texture(render_width, render_height);
   g_CopyBindGroup = create_copy_bind_group(present_source());
 }

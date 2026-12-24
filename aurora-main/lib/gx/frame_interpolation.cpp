@@ -73,17 +73,29 @@ public:
       m_count.store(count, std::memory_order_relaxed);
       m_next.store(0, std::memory_order_relaxed);
       m_remaining.store(count, std::memory_order_relaxed);
+      m_jobActive = true;
       ++m_generation;
     }
     m_wake.notify_all();
-    consume();
-    // Wait for stragglers to leave consume() entirely, not just finish their chunks,
-    // so the next dispatch can safely reset the shared counters.
-    while (m_remaining.load(std::memory_order_acquire) != 0 ||
-           m_active.load(std::memory_order_acquire) != 0) {
+    consume(count);
+    while (m_remaining.load(std::memory_order_acquire) != 0) {
       std::this_thread::yield();
     }
-    m_invoke = nullptr;
+    {
+      // Close the job gate under m_mutex so no late-waking worker can enter
+      // consume() for this job after we start draining m_active.
+      std::lock_guard lock(m_mutex);
+      m_jobActive = false;
+    }
+    // Wait for stragglers already inside consume() to exit completely before
+    // clearing m_invoke and destroying the caller's fn.
+    while (m_active.load(std::memory_order_acquire) != 0) {
+      std::this_thread::yield();
+    }
+    {
+      std::lock_guard lock(m_mutex);
+      m_invoke = nullptr;
+    }
   }
 
 private:
@@ -100,8 +112,7 @@ private:
     }
   }
 
-  void consume() {
-    const size_t count = m_count.load(std::memory_order_relaxed);
+  void consume(size_t count) {
     while (true) {
       const size_t begin = m_next.fetch_add(kChunk, std::memory_order_relaxed);
       if (begin >= count) {
@@ -118,15 +129,21 @@ private:
   void worker_loop() {
     uint64_t seenGeneration = 0;
     while (true) {
+      size_t count = 0;
       {
         std::unique_lock lock(m_mutex);
         m_wake.wait(lock, [&] { return m_generation != seenGeneration; });
         seenGeneration = m_generation;
-        // Counted under the mutex: when the dispatcher sees m_active == 0 every worker is
-        // parked or has not read the current generation, so a counter reset is safe.
-        m_active.fetch_add(1, std::memory_order_relaxed);
+        if (!m_jobActive) {
+          continue;
+        }
+        count = m_count.load(std::memory_order_relaxed);
+        // Counted under the mutex while m_jobActive is true: once run() clears
+        // m_jobActive under m_mutex and sees m_active == 0, no worker can touch
+        // m_invoke or the job counters for this generation.
+        m_active.fetch_add(1, std::memory_order_acq_rel);
       }
-      consume();
+      consume(count);
       m_active.fetch_sub(1, std::memory_order_release);
     }
   }
@@ -135,6 +152,7 @@ private:
   std::mutex m_mutex;
   std::condition_variable m_wake;
   uint64_t m_generation = 0;
+  bool m_jobActive = false;
   std::function<void(size_t)> m_invoke;
   std::atomic_size_t m_count{0};
   std::atomic_size_t m_next{0};

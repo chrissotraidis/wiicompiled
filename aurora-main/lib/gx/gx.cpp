@@ -571,6 +571,7 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
   if (canUseSourceCache) {
     if (auto handle = lookup_static_source_front_cache(sourceKey, sourceHash)) {
       if (obj.texObjId != 0) {
+        store_cached_texture(obj, handle);
         record_tex_obj_source_key(obj.texObjId, sourceKey);
       }
       return handle;
@@ -582,6 +583,7 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
       } else {
         const auto& handle = it->second.handle;
         if (obj.texObjId != 0) {
+          store_cached_texture(obj, handle);
           record_tex_obj_source_key(obj.texObjId, sourceKey);
         }
         store_static_source_front_cache(sourceKey, sourceHash, handle);
@@ -610,8 +612,35 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
     store_cached_texture(obj, handle);
     if (canUseSourceCache) {
       if (s_staticTextureSourceCache.size() >= 512) {
-        absl::erase_if(s_staticTextureSourceCache, [](const auto& item) { return item.second.handle.use_count() <= 1; });
-        clear_static_source_front_cache();
+        constexpr u64 kPressureIdleRevisions = 192;
+        const u64 revision = s_staticTextureCacheValidationRevision;
+        static u64 s_lastStaticPressureSweepRevision = 0;
+        if (revision != s_lastStaticPressureSweepRevision &&
+            (revision < s_lastStaticPressureSweepRevision ||
+             revision - s_lastStaticPressureSweepRevision >= 64)) {
+          bool hasEvictable = false;
+          for (const auto& [_, item] : s_staticTextureSourceCache) {
+            if (item.validationRevision != revision &&
+                revision - item.validationRevision > kPressureIdleRevisions &&
+                item.handle.use_count() <= 3) {
+              hasEvictable = true;
+              break;
+            }
+          }
+          if (hasEvictable) {
+            s_lastStaticPressureSweepRevision = revision;
+            clear_static_source_front_cache();
+            for (auto& entry : s_textureResolveIdentityCache) {
+              entry.valid = false;
+              entry.binding.reset();
+            }
+            absl::erase_if(s_staticTextureSourceCache, [revision](const auto& item) {
+              return item.second.validationRevision != revision &&
+                     revision - item.second.validationRevision > kPressureIdleRevisions &&
+                     item.second.handle.use_count() <= 1;
+            });
+          }
+        }
       }
       s_staticTextureSourceCache[sourceKey] = make_static_texture_source_entry(sourceKey, handle);
       store_static_source_front_cache(sourceKey, sourceHash, handle);
@@ -678,7 +707,15 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
     store_cached_texture(obj, handle, tlut.tlutObjId, tlut.tlutDataVersion);
     if (canUseSourceCache) {
       if (s_staticPaletteTextureSourceCache.size() >= 256) {
-        absl::erase_if(s_staticPaletteTextureSourceCache, [](const auto& item) { return item.second.handle.use_count() <= 1; });
+        constexpr u64 kPressureIdleRevisions = 192;
+        const u64 revision = s_staticTextureCacheValidationRevision;
+        // Palette source textures are not held in s_staticSourceFrontCache or
+        // s_textureResolveIdentityCache, so evict unowned idle entries directly.
+        absl::erase_if(s_staticPaletteTextureSourceCache, [revision](const auto& item) {
+          return item.second.validationRevision != revision &&
+                 revision - item.second.validationRevision > kPressureIdleRevisions &&
+                 item.second.handle.use_count() <= 1;
+        });
       }
       s_staticPaletteTextureSourceCache[sourceKey] = make_static_palette_texture_source_entry(sourceKey, handle);
       if (obj.texObjId != 0) {
@@ -987,7 +1024,20 @@ void set_render_scissor(const gfx::ClipRect& scissor) noexcept {
 
 const gfx::TextureBind& get_texture(GXTexMapID id) noexcept { return g_gxState.textures[static_cast<size_t>(id)]; }
 
+static void clear_texture_resolve_identity_cache() noexcept {
+  for (auto& entry : s_textureResolveIdentityCache) {
+    entry.valid = false;
+    entry.binding.reset();
+  }
+}
+
 void evict_texture_object(u32 texObjId) noexcept {
+  for (auto& entry : s_textureResolveIdentityCache) {
+    if (entry.valid && entry.identity.texObjId == texObjId) {
+      entry.valid = false;
+      entry.binding.reset();
+    }
+  }
   if (const auto it = s_textureObjectCaches.find(texObjId); it != s_textureObjectCaches.end()) {
     clear_texture_dependency(texObjId, it->second.tlutObjId);
     s_textureObjectCaches.erase(it);
@@ -1047,7 +1097,7 @@ constexpr u64 kSourceTextureIdleRevisions = 3600;
 template <typename Map>
 static bool has_idle_source_textures(const Map& cache, u64 revision) noexcept {
   for (const auto& [_, entry] : cache) {
-    if (revision - entry.validationRevision > kSourceTextureIdleRevisions && entry.handle.use_count() <= 2) {
+    if (revision - entry.validationRevision > kSourceTextureIdleRevisions && entry.handle.use_count() <= 3) {
       return true;
     }
   }
@@ -1085,13 +1135,13 @@ static void prune_idle_texture_caches() noexcept {
 
   // The source caches used to drop only unowned entries, and only once they held 512 (256 for palettes). The front
   // cache keeps a second reference to up to 256 of them, so it is emptied first; it refills on the next lookups.
-  if (has_idle_source_textures(s_staticTextureSourceCache, revision)) {
+  const bool hasIdleStatic = has_idle_source_textures(s_staticTextureSourceCache, revision);
+  if (hasIdleStatic) {
     clear_static_source_front_cache();
+    clear_texture_resolve_identity_cache();
     release_idle_source_textures(s_staticTextureSourceCache, revision);
   }
-  if (has_idle_source_textures(s_staticPaletteTextureSourceCache, revision)) {
-    release_idle_source_textures(s_staticPaletteTextureSourceCache, revision);
-  }
+  release_idle_source_textures(s_staticPaletteTextureSourceCache, revision);
 
   if (s_tlutObjectCaches.size() >= kTlutObjectCacheSoftLimit) {
     // Only drop palettes nothing depends on: an entry with users still records which cached conversions have to be thrown away when its bytes change.
@@ -1894,7 +1944,10 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
   config.blendFacDst = g_gxState.blendFacDst;
   config.blendOp = g_gxState.blendOp;
   config.pixelFmt = g_gxState.pixelFmt;
-  config.dstAlpha = effective_dst_alpha(g_gxState.pixelFmt, g_gxState.alphaUpdate, g_gxState.dstAlpha);
+  config.dstAlpha =
+      effective_dst_alpha(g_gxState.pixelFmt, g_gxState.alphaUpdate, g_gxState.dstAlpha) != UINT32_MAX
+          ? 1u
+          : UINT32_MAX;
   config.depthCompare = g_gxState.depthCompare;
   config.depthUpdate = g_gxState.depthUpdate;
   config.alphaUpdate = effective_alpha_update(g_gxState.pixelFmt, g_gxState.alphaUpdate);
@@ -1965,6 +2018,12 @@ static GXBindGroups build_bind_groups_uncached(const ShaderInfo& info) noexcept 
   };
 }
 
+namespace fifo {
+void shutdown() noexcept;
+}
+
+static uint64_t s_bindGroupCacheGeneration = 0;
+
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   ZoneScoped;
 
@@ -1975,6 +2034,7 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   constexpr size_t CacheSize = 1024;
   struct Entry {
     bool valid = false;
+    uint64_t generation = 0;
     u32 frame = 0;
     HashType hash = 0;
     TextureBindGroupCacheKey key{};
@@ -1985,13 +2045,15 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   const auto key = make_texture_bind_group_cache_key(info);
   const HashType hash = hash_texture_bind_group_cache_key(key);
   const u32 frame = gfx::current_frame();
+  const uint64_t generation = s_bindGroupCacheGeneration;
   auto& entry = cache[hash & (CacheSize - 1)];
-  if (entry.valid && entry.frame == frame && entry.hash == hash && entry.key == key) {
+  if (entry.valid && entry.generation == generation && entry.frame == frame && entry.hash == hash && entry.key == key) {
     return entry.bindGroups;
   }
 
   const auto bindGroups = build_bind_groups_uncached(info);
   entry.valid = true;
+  entry.generation = generation;
   entry.frame = frame;
   entry.hash = hash;
   entry.key = key;
@@ -2076,8 +2138,15 @@ void initialize() noexcept {
 
 void shutdown() noexcept {
   // TODO we should probably store this all in g_state.gx instead
+  ++s_bindGroupCacheGeneration;
+  fifo::shutdown();
   sSamplerBindGroupLayout = {};
   sTextureBindGroupLayout = {};
+  sEmptySampler = {};
+  sEmptyTexture = {};
+  sEmptyTextureView = {};
+  sPipelineLayout = {};
+  g_emptyTextureBindGroup = {};
   {
     std::lock_guard lock{sBindGroupLayoutMutex};
     sUniformBindGroupLayouts.clear();

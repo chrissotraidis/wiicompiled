@@ -2,6 +2,9 @@
 #include "gx_internal.h"
 
 #include "settings_overlay.h"
+namespace settings_overlay {
+bool FrameReadyForOverlay() noexcept;
+}
 
 #include <dolphin/gx/GXAurora.h>
 
@@ -98,8 +101,12 @@ PPC_NATIVE_OVERRIDE_VOID(8016f4dc, GX__SetTexCopyDst_8016f4dc, (uint32_t w, uint
 
 extern "C" void GX__SetCopyFilter_8016fa40(uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa) {
     uint8_t sp[12][2]={}, vfb[7]={};
-    if(spa) std::memcpy(sp, GuestToHostPtr(spa, 24), 24);
-    if(vfa) std::memcpy(vfb, GuestToHostPtr(vfa, 7), 7);
+    if (spa) {
+        if (const void* p = GuestToHostPtr(spa, 24)) std::memcpy(sp, p, 24);
+    }
+    if (vfa) {
+        if (const void* p = GuestToHostPtr(vfa, 7)) std::memcpy(vfb, p, 7);
+    }
     GXSetCopyFilter((GXBool)aa, sp, (GXBool)vf, vfb);
 }
 PPC_NATIVE_OVERRIDE_VOID(8016fa40, GX__SetCopyFilter_8016fa40, (uint32_t aa, uint32_t spa, uint32_t vf, uint32_t vfa), (aa, spa, vf, vfa));
@@ -124,7 +131,11 @@ extern "C" void GX__CopyDisp_8016fc38(uint32_t da, uint32_t c) {
     // Present immediately so post-copy draws don't leak into this frame. Join at the DONE phase
     // (not the cheaper SEALED phase GXDrawDone waits for) because ImGui's draw lists, owned by
     // Aurora's render worker, replay during encode; aurora_end_frame would join here anyway.
-    aurora_wait_for_frame_worker();
+    if (!settings_overlay::FrameReadyForOverlay()) {
+        g_auroraFrameActive.store(false, std::memory_order_release);
+        g_auroraFrameHadWork.store(false, std::memory_order_release);
+        return;
+    }
     settings_overlay::Draw();
     // Seal, pace to the VI retrace boundary (Aurora renders the sealed frame
     // during the wait), and pre-warm the next frame.
@@ -152,9 +163,29 @@ extern "C" void GX__CopyTex_8016fd74(uint32_t da, uint32_t c) {
     // auto-downloaded, so guest reads see stale RAM; call aurora_flush_efb_copies_to_ram if a
     // copy needs reading back.
     GXCopyTex(GuestToHostPtr(da), (GXBool)c);
-    RememberEfbCopyDestination(
-        da, GXGetTexBufferSize(g_texCopyState.dstWidth, g_texCopyState.dstHeight,
-                               g_texCopyState.dstFormat, GX_FALSE, 0));
+    const uint32_t copySize = GXGetTexBufferSize(g_texCopyState.dstWidth, g_texCopyState.dstHeight,
+                                                 g_texCopyState.dstFormat, GX_FALSE, 0);
+    RememberEfbCopyDestination(da, copySize);
+    if (copySize > 0) {
+        const uint64_t copyStart = CanonicalizeGxMainRamAddress(da);
+        const uint64_t copyEnd = copyStart + copySize;
+        std::lock_guard<std::mutex> guard(g_texObjMutex);
+        for (BoundTexInfo& bound : g_boundTexMaps) {
+            if (bound.dataAddr != 0) {
+                const uint8_t maxLod = bound.maxLod > 0.0f
+                    ? static_cast<uint8_t>(std::min(bound.maxLod, 255.0f))
+                    : 0u;
+                const uint64_t boundStart = bound.dataAddr;
+                const uint64_t boundEnd = boundStart + std::max<uint32_t>(
+                    GXGetTexBufferSize(bound.width, bound.height, bound.format,
+                                       bound.mipmap ? GX_TRUE : GX_FALSE, maxLod),
+                    1u);
+                if (boundStart < copyEnd && boundEnd > copyStart) {
+                    bound = BoundTexInfo{};
+                }
+            }
+        }
+    }
     GXSetTexCopySrc(rawSrcLeft, rawSrcTop, rawSrcWidth, rawSrcHeight);
 }
 PPC_NATIVE_OVERRIDE_VOID(8016fd74, GX__CopyTex_8016fd74, (uint32_t da, uint32_t c), (da, c));

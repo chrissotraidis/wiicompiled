@@ -2,10 +2,12 @@
 #include "hle/guest_printf.h"
 #include "memory.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -89,10 +91,13 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
             continue;
         }
 
+        constexpr int kMaxFormatField = 65536;
         size_t cur = i + 1;
         std::string flags;
-        while (cur < fmt.size() && std::strchr("-+ #0", fmt[cur])) {
-            flags.push_back(fmt[cur]);
+        while (cur < fmt.size() && fmt[cur] != '\0' && std::strchr("-+ #0", fmt[cur]) != nullptr) {
+            if (flags.find(fmt[cur]) == std::string::npos) {
+                flags.push_back(fmt[cur]);
+            }
             ++cur;
         }
 
@@ -102,15 +107,17 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
             widthFromArg = true;
             ++cur;
         } else {
-            int parsed = 0;
+            uint64_t parsed = 0;
             bool seen = false;
             while (cur < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[cur]))) {
                 seen = true;
-                parsed = (parsed * 10) + (fmt[cur] - '0');
+                if (parsed < static_cast<uint64_t>(kMaxFormatField)) {
+                    parsed = (parsed * 10u) + static_cast<uint64_t>(fmt[cur] - '0');
+                }
                 ++cur;
             }
             if (seen) {
-                width = parsed;
+                width = static_cast<int>(std::min<uint64_t>(parsed, static_cast<uint64_t>(kMaxFormatField)));
             }
         }
 
@@ -122,14 +129,17 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
                 precisionFromArg = true;
                 ++cur;
             } else {
-                int parsed = 0;
+                uint64_t parsed = 0;
                 bool seen = false;
                 while (cur < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[cur]))) {
                     seen = true;
-                    parsed = (parsed * 10) + (fmt[cur] - '0');
+                    if (parsed < static_cast<uint64_t>(kMaxFormatField)) {
+                        parsed = (parsed * 10u) + static_cast<uint64_t>(fmt[cur] - '0');
+                    }
                     ++cur;
                 }
-                precision = seen ? parsed : 0; // "%.s" -> precision 0
+                precision = seen ? static_cast<int>(std::min<uint64_t>(parsed, static_cast<uint64_t>(kMaxFormatField)))
+                                 : 0; // "%.s" -> precision 0
             }
         }
 
@@ -156,17 +166,19 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
         }
 
         if (widthFromArg) {
-            width = static_cast<int32_t>(next32());
-            if (width < 0) {
-                flags.push_back('-');
-                width = -width;
+            const int64_t rawWidth = static_cast<int32_t>(next32());
+            if (rawWidth < 0) {
+                if (flags.find('-') == std::string::npos) {
+                    flags.push_back('-');
+                }
+                width = static_cast<int>(std::min<int64_t>(-rawWidth, kMaxFormatField));
+            } else {
+                width = static_cast<int>(std::min<int64_t>(rawWidth, kMaxFormatField));
             }
         }
         if (precisionFromArg) {
-            precision = static_cast<int32_t>(next32());
-            if (precision < 0) {
-                precision = -1; // Negative precision is treated as if it's omitted.
-            }
+            const int32_t rawPrec = static_cast<int32_t>(next32());
+            precision = rawPrec < 0 ? -1 : std::min<int>(rawPrec, kMaxFormatField);
         }
 
         if (cur >= fmt.size()) {
@@ -177,15 +189,17 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
         char spec = fmt[cur];
         ++cur;
 
-        std::ostringstream pieceBuilder;
-        pieceBuilder << "%";
-        if (!flags.empty()) pieceBuilder << flags;
-        if (width >= 0) pieceBuilder << width;
-        if (precision >= 0) pieceBuilder << "." << precision;
-        pieceBuilder << length << spec;
-        const std::string piece = pieceBuilder.str();
+        auto buildPiece = [&](const char* effectiveLength) {
+            std::ostringstream pieceBuilder;
+            pieceBuilder << "%";
+            if (!flags.empty()) pieceBuilder << flags;
+            if (width >= 0) pieceBuilder << width;
+            if (precision >= 0) pieceBuilder << "." << precision;
+            pieceBuilder << effectiveLength << spec;
+            return pieceBuilder.str();
+        };
 
-        auto appendWithSnprintf = [&](auto value) {
+        auto appendWithSnprintf = [&](const std::string& piece, auto value) {
             int needed = std::snprintf(nullptr, 0, piece.c_str(), value);
             if (needed <= 0) {
                 return;
@@ -196,31 +210,36 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
             appendText(buf);
         };
 
+        // PowerPC 32-bit guest `long`, `size_t`, and `ptrdiff_t` are 32-bit;
+        // match the host printf length modifier to the exact C++ type we pass
+        // so LP64 hosts never read 64-bit args or treat char* as wchar_t*.
+        const char* intLength = (length == "h" || length == "hh") ? length.c_str() : "";
+
         switch (spec) {
             case 's': {
                 uint32_t ptr = next32();
                 std::string guest = readString(ptr);
-                appendWithSnprintf(guest.c_str());
+                appendWithSnprintf(buildPiece(""), guest.c_str());
                 break;
             }
             case 'c': {
-                char ch = static_cast<char>(next32() & 0xFF);
-                appendWithSnprintf(ch);
+                int ch = static_cast<unsigned char>(next32() & 0xFF);
+                appendWithSnprintf(buildPiece(""), ch);
                 break;
             }
             case 'p': {
                 uint32_t ptr = next32();
-                appendWithSnprintf(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)));
+                appendWithSnprintf(buildPiece(""), reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)));
                 break;
             }
             case 'd':
             case 'i': {
                 if (length == "ll") {
-                    int64_t v = static_cast<int64_t>(next64());
-                    appendWithSnprintf(v);
+                    long long v = static_cast<long long>(static_cast<int64_t>(next64()));
+                    appendWithSnprintf(buildPiece("ll"), v);
                 } else {
-                    int32_t v = static_cast<int32_t>(next32());
-                    appendWithSnprintf(v);
+                    int v = static_cast<int>(static_cast<int32_t>(next32()));
+                    appendWithSnprintf(buildPiece(intLength), v);
                 }
                 break;
             }
@@ -229,11 +248,11 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
             case 'X':
             case 'o': {
                 if (length == "ll") {
-                    uint64_t v = next64();
-                    appendWithSnprintf(v);
+                    unsigned long long v = static_cast<unsigned long long>(next64());
+                    appendWithSnprintf(buildPiece("ll"), v);
                 } else {
-                    uint32_t v = next32();
-                    appendWithSnprintf(v);
+                    unsigned int v = static_cast<unsigned int>(next32());
+                    appendWithSnprintf(buildPiece(intLength), v);
                 }
                 break;
             }
@@ -242,12 +261,12 @@ std::string RuntimeHle::FormatGuestPrintf(const std::string& fmt,
             case 'g': case 'G':
             case 'a': case 'A': {
                 double v = nextDouble();
-                appendWithSnprintf(v);
+                appendWithSnprintf(buildPiece(""), v);
                 break;
             }
             case 'n': {
                 uint32_t ptr = next32();
-                if (ptr != 0) {
+                if (ptr != 0 && Memory::Contains(ptr, 4)) {
                     Memory::Write32(ptr, static_cast<uint32_t>(outChars));
                 }
                 break;

@@ -67,7 +67,8 @@ struct SdlVfsSqliteFile {
 
 static std::mutex g_pipelineMutex;
 static bool g_hasPipelineThread = false;
-static bool g_pipelineFrameActive = false;
+static std::atomic_bool g_pipelineFrameActive{false};
+static std::atomic<uint64_t> g_pipelineTableGeneration{1};
 static std::atomic_bool g_skipUnreadyGxPipelines = false;
 static size_t g_pipelinesPerFrame = 0;
 // Keep first-use compilation bounded. The render command stream remains ordered;
@@ -157,7 +158,7 @@ static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
 static sqlite3* g_pipelineCacheDb = nullptr;
 static sqlite3_stmt* g_pipelineCacheLoadStmt = nullptr;
 static sqlite3_stmt* g_pipelineCacheUpsertStmt = nullptr;
-static bool g_pipelineCacheBroken = false;
+static std::atomic_bool g_pipelineCacheBroken{false};
 static std::thread g_pipelineCacheWriterThread;
 static std::condition_variable g_pipelineCacheWriterCv;
 static std::mutex g_pipelineCacheWriterMutex;
@@ -452,12 +453,15 @@ static PipelineCacheWrite make_pipeline_cache_write(ShaderType type, PipelineRef
 }
 
 static void enqueue_pipeline_cache_write(PipelineCacheWrite write) {
-  if (g_pipelineCacheBroken || g_pipelineCacheDb == nullptr) {
+  if (g_pipelineCacheBroken.load(std::memory_order_acquire) || !g_pipelineCacheWriterThread.joinable()) {
     return;
   }
 
   {
     std::lock_guard lock{g_pipelineCacheWriterMutex};
+    if (g_pipelineCacheBroken.load(std::memory_order_acquire) || g_pipelineCacheDb == nullptr) {
+      return;
+    }
     if (!g_pipelineCachePendingWrites.insert(write.hash).second) {
       return;
     }
@@ -467,11 +471,14 @@ static void enqueue_pipeline_cache_write(PipelineCacheWrite write) {
 }
 
 static void enqueue_pipeline_scene_link(const PipelineSceneLink& link) {
-  if (g_pipelineCacheBroken || g_pipelineCacheDb == nullptr) {
+  if (g_pipelineCacheBroken.load(std::memory_order_acquire) || !g_pipelineCacheWriterThread.joinable()) {
     return;
   }
   {
     std::lock_guard lock{g_pipelineCacheWriterMutex};
+    if (g_pipelineCacheBroken.load(std::memory_order_acquire) || g_pipelineCacheDb == nullptr) {
+      return;
+    }
     g_pipelineSceneLinkQueue.push_back(link);
   }
   g_pipelineCacheWriterCv.notify_one();
@@ -538,7 +545,8 @@ static bool remove_pending_pipeline(Queue& queue, PipelineRef hash) {
 }
 
 template <typename PipelineConfig>
-static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& config, NewPipelineCallback&& cb,
+static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& config,
+                                      wgpu::RenderPipeline (*createFn)(const PipelineConfig&),
                                       bool persist, std::optional<uint32_t> firstFrameUsedOverride,
                                       bool sceneReplay = false) {
   ZoneScoped;
@@ -615,7 +623,7 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
           targetQueue.emplace_back(PendingPipeline{
               .hash = hash,
               .firstFrameUsed = firstFrameUsed,
-              .create = std::move(cb),
+              .create = [config, createFn] { return createFn(config); },
               .retain = !(cachePreload && !sceneReplay && g_prewarmWarmOnly),
           });
           g_pendingPipelines.insert(hash);
@@ -630,7 +638,7 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
   }
 
   if (syncCreate) {
-    const auto pipeline = cb();
+    const auto pipeline = createFn(config);
     {
       std::scoped_lock guard{g_pipelineMutex};
       removedPending = remove_pending_pipeline(g_priorityPipelines, hash);
@@ -1105,7 +1113,7 @@ static bool replay_scene_recipe(ShaderType type, uint32_t configVersion, CreateF
       return false;
     }
   }
-  find_pipeline_impl(type, config, [=] { return create(config); }, false, firstFrameUsed, true);
+  find_pipeline_impl(type, config, create, false, firstFrameUsed, true);
   return true;
 }
 
@@ -1215,6 +1223,7 @@ static void pipeline_cache_writer() {
     }
 
     if (writeFailed) {
+      std::lock_guard lock(g_pipelineCacheWriterMutex);
       pipeline_cache_abort();
       return;
     }
@@ -1290,7 +1299,8 @@ static void compile_pending_pipeline(PendingPipeline pending) {
   auto result = pending.create();
   {
     std::lock_guard lock{g_pipelineMutex};
-    const bool retain = pending.retain || g_retainDemanded.erase(pending.hash) > 0;
+    const bool demanded = g_retainDemanded.erase(pending.hash) > 0;
+    const bool retain = pending.retain || demanded;
     if (retain) {
       const auto [_, inserted] = g_pipelines.try_emplace(pending.hash, CachedPipeline{
                                                                            .pipeline = std::move(result),
@@ -1421,7 +1431,7 @@ static void load_pipeline_cache_entries(ShaderType type, uint32_t configVersion,
     }
 
     g_prewarmWarmOnly = prewarmLoaded++ >= RetainedPrewarmPipelineBuilds;
-    find_pipeline_impl(type, config, [=] { return create(config); }, false, firstFrameUsed);
+    find_pipeline_impl(type, config, create, false, firstFrameUsed);
     g_prewarmWarmOnly = false;
     --prewarmRemaining;
   }
@@ -1486,13 +1496,15 @@ static void stop_pipeline_cache_writer() {
 }
 
 template <>
-PipelineRef find_pipeline(ShaderType type, const clear::PipelineConfig& config, NewPipelineCallback&& cb) {
-  return find_pipeline_impl(type, config, std::move(cb), true, std::nullopt);
+PipelineRef find_pipeline(ShaderType type, const clear::PipelineConfig& config,
+                          wgpu::RenderPipeline (*createFn)(const clear::PipelineConfig&)) {
+  return find_pipeline_impl(type, config, createFn, true, std::nullopt);
 }
 
 template <>
-PipelineRef find_pipeline(ShaderType type, const gx::PipelineConfig& config, NewPipelineCallback&& cb) {
-  return find_pipeline_impl(type, config, std::move(cb), true, std::nullopt);
+PipelineRef find_pipeline(ShaderType type, const gx::PipelineConfig& config,
+                          wgpu::RenderPipeline (*createFn)(const gx::PipelineConfig&)) {
+  return find_pipeline_impl(type, config, createFn, true, std::nullopt);
 }
 
 void initialize_pipeline_cache() {
@@ -1543,7 +1555,9 @@ void shutdown_pipeline_cache() {
   g_pipelineCacheBroken = false;
   g_pipelineFrameActive = false;
   g_pipelinesPerFrame = 0;
+  g_pipelineTableGeneration.fetch_add(1, std::memory_order_release);
   g_pipelines.clear();
+  g_retainDemanded.clear();
   g_priorityPipelines.clear();
   g_backgroundPipelines.clear();
   g_pendingPipelines.clear();
@@ -1627,6 +1641,38 @@ uint32_t queued_pipeline_count() noexcept {
 #endif
 }
 
+struct ThreadLocalPipelineSlot {
+  uint64_t generation = 0;
+  PipelineRef ref = 0;
+  WGPURenderPipeline raw = nullptr;
+};
+
+static constexpr size_t kThreadLocalPipelineSlots = 256;
+
+static std::array<ThreadLocalPipelineSlot, kThreadLocalPipelineSlots>& thread_local_pipeline_cache() noexcept {
+  thread_local std::array<ThreadLocalPipelineSlot, kThreadLocalPipelineSlots> cache{};
+  return cache;
+}
+
+static void remember_thread_local_pipeline(PipelineRef ref, WGPURenderPipeline raw) noexcept {
+  if (raw == nullptr) {
+    return;
+  }
+  auto& slot = thread_local_pipeline_cache()[static_cast<size_t>(ref) & (kThreadLocalPipelineSlots - 1)];
+  slot.generation = g_pipelineTableGeneration.load(std::memory_order_acquire);
+  slot.ref = ref;
+  slot.raw = raw;
+}
+
+WGPURenderPipeline try_pipeline_raw_fast(PipelineRef ref) noexcept {
+  const uint64_t gen = g_pipelineTableGeneration.load(std::memory_order_acquire);
+  const auto& slot = thread_local_pipeline_cache()[static_cast<size_t>(ref) & (kThreadLocalPipelineSlots - 1)];
+  if (slot.generation == gen && slot.ref == ref && slot.raw != nullptr) {
+    return slot.raw;
+  }
+  return nullptr;
+}
+
 bool try_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
   std::scoped_lock lock{g_pipelineMutex};
   const auto it = g_pipelines.find(ref);
@@ -1634,6 +1680,7 @@ bool try_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
     return false;
   }
   pipeline = it->second.pipeline;
+  remember_thread_local_pipeline(ref, pipeline.Get());
   return true;
 }
 
@@ -1669,6 +1716,7 @@ static bool wait_pipeline_impl(PipelineRef ref, wgpu::RenderPipeline& pipeline, 
     return false;
   }
   pipeline = it->second.pipeline;
+  remember_thread_local_pipeline(ref, pipeline.Get());
   lock.unlock();
   if (waited >= std::chrono::milliseconds(8)) {
     static std::atomic<int64_t> lastReportNanos{0};

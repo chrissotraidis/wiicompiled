@@ -34,43 +34,43 @@ size_t calc_offset_rgba8(uint32_t x, uint32_t y, uint32_t width) {
 /**
  * Downscales RGBA8 data using a simple box filter.
  */
-ByteBuffer downscale(const uint8_t* src, uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth, uint32_t dstHeight) {
-  ByteBuffer dst{calc_size_rgba8(dstWidth, dstHeight)};
+void downscale_into(const uint8_t* src, uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth, uint32_t dstHeight,
+                    std::vector<uint8_t>& dst) {
+  dst.resize(calc_size_rgba8(dstWidth, dstHeight));
   auto* dstPixels = dst.data();
+  const size_t srcStride = static_cast<size_t>(srcWidth) * 4;
+  const size_t dstStride = static_cast<size_t>(dstWidth) * 4;
   for (uint32_t y = 0; y < dstHeight; ++y) {
     const uint32_t srcY0 = std::min(y * 2, srcHeight - 1);
     const uint32_t srcY1 = std::min(srcY0 + 1, srcHeight - 1);
+    const uint8_t* row0 = src + static_cast<size_t>(srcY0) * srcStride;
+    const uint8_t* row1 = src + static_cast<size_t>(srcY1) * srcStride;
+    uint8_t* outRow = dstPixels + static_cast<size_t>(y) * dstStride;
     for (uint32_t x = 0; x < dstWidth; ++x) {
       const uint32_t srcX0 = std::min(x * 2, srcWidth - 1);
       const uint32_t srcX1 = std::min(srcX0 + 1, srcWidth - 1);
-      const size_t sampleOffsets[4] = {
-          calc_offset_rgba8(srcX0, srcY0, srcWidth),
-          calc_offset_rgba8(srcX1, srcY0, srcWidth),
-          calc_offset_rgba8(srcX0, srcY1, srcWidth),
-          calc_offset_rgba8(srcX1, srcY1, srcWidth),
-      };
-      uint8_t* out = dstPixels + calc_offset_rgba8(x, y, dstWidth);
-      for (size_t channel = 0; channel < 4; ++channel) {
-        uint32_t sum = 0;
-        for (const size_t offset : sampleOffsets) {
-          sum += src[offset + channel];
-        }
-        out[channel] = static_cast<uint8_t>((sum + 2) / 4);
-      }
+      const uint8_t* p00 = row0 + static_cast<size_t>(srcX0) * 4;
+      const uint8_t* p10 = row0 + static_cast<size_t>(srcX1) * 4;
+      const uint8_t* p01 = row1 + static_cast<size_t>(srcX0) * 4;
+      const uint8_t* p11 = row1 + static_cast<size_t>(srcX1) * 4;
+      uint8_t* out = outRow + static_cast<size_t>(x) * 4;
+      out[0] = static_cast<uint8_t>((static_cast<uint32_t>(p00[0]) + p10[0] + p01[0] + p11[0] + 2u) >> 2);
+      out[1] = static_cast<uint8_t>((static_cast<uint32_t>(p00[1]) + p10[1] + p01[1] + p11[1] + 2u) >> 2);
+      out[2] = static_cast<uint8_t>((static_cast<uint32_t>(p00[2]) + p10[2] + p01[2] + p11[2] + 2u) >> 2);
+      out[3] = static_cast<uint8_t>((static_cast<uint32_t>(p00[3]) + p10[3] + p01[3] + p11[3] + 2u) >> 2);
     }
   }
-  return dst;
 }
 
 float avg_diff(const uint8_t* lhs, const uint8_t* rhs, uint32_t width, uint32_t height) {
-  double diffSum = 0.0;
+  uint64_t diffSum = 0;
   const size_t byteCount = calc_size_rgba8(width, height);
   for (size_t i = 0; i < byteCount; ++i) {
     const int diff = static_cast<int>(lhs[i]) - static_cast<int>(rhs[i]);
-    diffSum += static_cast<double>(diff * diff);
+    diffSum += static_cast<uint64_t>(diff * diff);
   }
   const double sampleCount = static_cast<double>(width) * static_cast<double>(height) * 4.0;
-  return static_cast<float>(std::sqrt(diffSum / sampleCount) / 2.56);
+  return static_cast<float>(std::sqrt(static_cast<double>(diffSum) / sampleCount) / 2.56);
 }
 
 /**
@@ -79,12 +79,12 @@ float avg_diff(const uint8_t* lhs, const uint8_t* rhs, uint32_t width, uint32_t 
  * difference between the original and downscaled mipmaps.
  */
 bool arb_mip_check(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
-  if (mips < 2) {
+  if (width == 0 || height == 0 || mips < 2) {
     return false;
   }
 
   const uint32_t maxMips = max_texture_mip_count(width, height);
-  if (mips > maxMips) {
+  if (mips > maxMips || mips > 16) {
     Log.warn("arb_mip_check: mip count {} exceeds the {} levels supported by {}x{}", mips, maxMips, width, height);
     return false;
   }
@@ -94,8 +94,7 @@ bool arb_mip_check(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint
     uint32_t width;
     uint32_t height;
   };
-  std::vector<MipLevel> levels;
-  levels.reserve(mips);
+  std::array<MipLevel, 16> levels{};
 
   size_t offset = 0;
   for (uint32_t mip = 0; mip < mips; ++mip) {
@@ -104,20 +103,22 @@ bool arb_mip_check(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint
       Log.warn("arb_mip_check: expected at least {} bytes, got {}", offset + mipSize, data.size());
       return false;
     }
-    levels.push_back({data.data() + offset, width, height});
+    levels[mip] = {data.data() + offset, width, height};
     offset += mipSize;
     width = std::max(width >> 1, 1u);
     height = std::max(height >> 1, 1u);
   }
 
-  ByteBuffer downscaled;
+  static thread_local std::vector<uint8_t> scratchA;
+  static thread_local std::vector<uint8_t> scratchB;
+  auto* cur = &scratchA;
+  auto* prev = &scratchB;
   float totalDiff = 0.0f;
   for (uint32_t mip = 0; mip + 1 < mips; ++mip) {
-    const uint8_t* src = mip == 0 ? levels[mip].data : downscaled.data();
-    downscaled = downscale(src, levels[mip].width, levels[mip].height, levels[mip + 1].width,
-                           levels[mip + 1].height);
-    totalDiff += avg_diff(levels[mip + 1].data, downscaled.data(), levels[mip + 1].width,
-                          levels[mip + 1].height);
+    const uint8_t* src = mip == 0 ? levels[mip].data : prev->data();
+    downscale_into(src, levels[mip].width, levels[mip].height, levels[mip + 1].width, levels[mip + 1].height, *cur);
+    totalDiff += avg_diff(levels[mip + 1].data, cur->data(), levels[mip + 1].width, levels[mip + 1].height);
+    std::swap(cur, prev);
   }
   return (totalDiff / static_cast<float>(mips - 1)) > kArbMipThreshold;
 }
@@ -689,28 +690,46 @@ ConvertedTexture convert_texture_palette(u32 textureFormat, uint32_t width, uint
     return {};
   }
 
-  ByteBuffer pixels;
-  pixels.reserve_extra(indices.data.size() / sizeof(u16) * 4);
-
-  const auto* indexData = reinterpret_cast<const u16*>(indices.data.data());
   const uint32_t baseWidth = width;
   const uint32_t baseHeight = height;
-  size_t offset = 0;
-  for (u32 mip = 0; mip < mips; ++mip) {
-    const size_t pixelCount = static_cast<size_t>(width) * height;
-    for (size_t i = 0; i < pixelCount; ++i) {
-      const u32 index = indexData[offset + i];
-      if (index >= tlutEntries) {
-        constexpr uint8_t transparent[4] = {0, 0, 0, 0};
-        pixels.append(transparent, sizeof(transparent));
-        continue;
+  size_t totalPixels = 0;
+  {
+    uint32_t mw = baseWidth;
+    uint32_t mh = baseHeight;
+    for (u32 mip = 0; mip < mips; ++mip) {
+      if (mw == 0 || mh == 0 || static_cast<size_t>(mw) > (SIZE_MAX / 4) / static_cast<size_t>(mh)) {
+        return {};
       }
-      const size_t src = static_cast<size_t>(index) * 4;
-      pixels.append(palette.data.data() + src, 4);
+      const size_t mipPixels = static_cast<size_t>(mw) * mh;
+      if (mipPixels > SIZE_MAX / 4 - totalPixels) {
+        return {};
+      }
+      totalPixels += mipPixels;
+      mw = std::max(mw >> 1, 1u);
+      mh = std::max(mh >> 1, 1u);
     }
-    offset += pixelCount;
-    width = std::max(width >> 1, 1u);
-    height = std::max(height >> 1, 1u);
+  }
+  const size_t indexCount = indices.data.size() / sizeof(u16);
+  if (totalPixels == 0 || totalPixels > indexCount) {
+    return {};
+  }
+
+  ByteBuffer pixels{totalPixels * 4};
+  if (pixels.data() == nullptr || pixels.size() != totalPixels * 4) {
+    return {};
+  }
+
+  const auto* indexData = reinterpret_cast<const u16*>(indices.data.data());
+  const uint8_t* paletteBytes = palette.data.data();
+  const size_t paletteCount = std::min<size_t>(tlutEntries, palette.data.size() / 4);
+  uint8_t* dstBytes = pixels.data();
+  for (size_t i = 0; i < totalPixels; ++i) {
+    const u32 index = indexData[i];
+    if (index < paletteCount) {
+      std::memcpy(dstBytes + i * 4, paletteBytes + static_cast<size_t>(index) * 4, 4);
+    } else {
+      std::memset(dstBytes + i * 4, 0, 4);
+    }
   }
 
   bool hasArbitraryMips = arb_mip_check(baseWidth, baseHeight, mips, pixels);

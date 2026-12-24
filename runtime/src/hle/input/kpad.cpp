@@ -189,8 +189,11 @@ public:
     size_t PostStreamFrames() const { return m_postStreamFrames; }
     bool AutoArmAtCountdown(uint32_t stage)
     {
-        const char* autoStart = std::getenv("KARTPAD_RKG_AUTOSTART_V2");
-        if (stage != 1 || autoStart == nullptr || std::strcmp(autoStart, "1") != 0) {
+        static const bool autoStart = [] {
+            const char* env = std::getenv("KARTPAD_RKG_AUTOSTART_V2");
+            return env != nullptr && std::strcmp(env, "1") == 0;
+        }();
+        if (!autoStart || stage != 1) {
             return false;
         }
         return Arm();
@@ -663,29 +666,64 @@ float ReadKeyboardAxisLevel(const bool* keys, int keyCount, SDL_Scancode code)
     return syntheticallyDown ? (FullSyntheticStickEnabled() ? 1.0f : 0.35f) : 0.0f;
 }
 
+bool LogInputSamplesEnabled()
+{
+    static const bool enabled = [] {
+        const char* value = std::getenv("KARTPAD_LOG_INPUT_SAMPLES");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 uint32_t ReadKeyboardButtons(uint32_t chan)
 {
+    if (chan == 0) return 0; // Channel zero uses the saved PAD mappings.
     int keyCount = 0;
     const bool* keys = SDL_GetKeyboardState(&keyCount);
-    const auto down = [&](SDL_Scancode code) { return IsKeyDown(keys, keyCount, code); };
-
+    static constexpr SDL_Scancode kP1[] = {
+        SDL_SCANCODE_R, SDL_SCANCODE_F, SDL_SCANCODE_2, SDL_SCANCODE_T,
+        SDL_SCANCODE_Y, SDL_SCANCODE_H, SDL_SCANCODE_G,
+    };
+    static constexpr SDL_Scancode kP2[] = {
+        SDL_SCANCODE_O, SDL_SCANCODE_P, SDL_SCANCODE_3, SDL_SCANCODE_J,
+        SDL_SCANCODE_L, SDL_SCANCODE_K, SDL_SCANCODE_I,
+    };
+    static constexpr SDL_Scancode kP3[] = {
+        SDL_SCANCODE_X, SDL_SCANCODE_C, SDL_SCANCODE_4, SDL_SCANCODE_Z,
+        SDL_SCANCODE_V, SDL_SCANCODE_N, SDL_SCANCODE_B,
+    };
+    const SDL_Scancode* list = chan == 1 ? kP1 : chan == 2 ? kP2 : kP3;
+    const size_t count = chan == 1 ? std::size(kP1) : chan == 2 ? std::size(kP2) : std::size(kP3);
     uint32_t buttons = 0;
-    for (int code = 0; code < SDL_SCANCODE_COUNT; ++code) {
-        const auto scancode = static_cast<SDL_Scancode>(code);
-        if (down(scancode)) buttons |= ButtonForScancode(chan, scancode);
+    for (size_t i = 0; i < count; ++i) {
+        if (IsKeyDown(keys, keyCount, list[i])) buttons |= ButtonForScancode(chan, list[i]);
     }
     return buttons;
 }
 
 uint32_t ReadClassicButtons(uint32_t chan)
 {
+    if (chan == 0) return 0;
     int keyCount = 0;
     const bool* keys = SDL_GetKeyboardState(&keyCount);
+    static constexpr SDL_Scancode kP1[] = {
+        SDL_SCANCODE_R, SDL_SCANCODE_F, SDL_SCANCODE_2, SDL_SCANCODE_T,
+        SDL_SCANCODE_Y, SDL_SCANCODE_H, SDL_SCANCODE_G, SDL_SCANCODE_V, SDL_SCANCODE_B,
+    };
+    static constexpr SDL_Scancode kP2[] = {
+        SDL_SCANCODE_O, SDL_SCANCODE_P, SDL_SCANCODE_3, SDL_SCANCODE_J,
+        SDL_SCANCODE_L, SDL_SCANCODE_K, SDL_SCANCODE_I, SDL_SCANCODE_N, SDL_SCANCODE_M,
+    };
+    static constexpr SDL_Scancode kP3[] = {
+        SDL_SCANCODE_X, SDL_SCANCODE_C, SDL_SCANCODE_4, SDL_SCANCODE_Z,
+        SDL_SCANCODE_V, SDL_SCANCODE_N, SDL_SCANCODE_B,
+    };
+    const SDL_Scancode* list = chan == 1 ? kP1 : chan == 2 ? kP2 : kP3;
+    const size_t count = chan == 1 ? std::size(kP1) : chan == 2 ? std::size(kP2) : std::size(kP3);
     uint32_t buttons = 0;
-    for (int code = 0; code < SDL_SCANCODE_COUNT; ++code) {
-        const auto scancode = static_cast<SDL_Scancode>(code);
-        if (IsKeyDown(keys, keyCount, scancode)) {
-            buttons |= ClassicButtonForScancode(chan, scancode);
+    for (size_t i = 0; i < count; ++i) {
+        if (IsKeyDown(keys, keyCount, list[i])) {
+            buttons |= ClassicButtonForScancode(chan, list[i]);
         }
     }
     return buttons;
@@ -880,8 +918,8 @@ constexpr uint32_t kClHold = 0x60, kClTrig = 0x64, kClRelease = 0x68, kClLStick 
 // KPADUnifiedWpadStatus: WPADStatus / WPADFSStatus / WPADCLStatus union, then fmt.
 constexpr uint32_t kUnifiedSize = 0x38;
 constexpr uint32_t kUButton = 0x00, kUAccX = 0x02, kUAccY = 0x04, kUAccZ = 0x06, kUObj = 0x08, kUDev = 0x28,
-                   kUErr = 0x29, kUFsStickX = 0x2A, kUFsStickY = 0x2B, kUFsAccX = 0x2C, kUFsAccY = 0x2E,
-                   kUFsAccZ = 0x30, kUClButton = 0x2A, kUClLStickX = 0x2C, kUClLStickY = 0x2E, kUClRStickX = 0x30,
+                   kUErr = 0x29, kUFsAccX = 0x2A, kUFsAccY = 0x2C, kUFsAccZ = 0x2E, kUFsStickX = 0x30,
+                   kUFsStickY = 0x31, kUClButton = 0x2A, kUClLStickX = 0x2C, kUClLStickY = 0x2E, kUClRStickX = 0x30,
                    kUClRStickY = 0x32, kUClTriggerL = 0x34, kUClTriggerR = 0x35, kUFmt = 0x36;
 
 // WPAD device types (WPAD_DEV_*) and the data formats KPAD runs each of them
@@ -1041,14 +1079,16 @@ void WriteUnifiedStatus(uint32_t addr, const WiiRemoteInput::KpadSample* sample)
         Memory::Write8(addr + kUFmt, kFmtClassicAccDpd);
     } else if (sample->hasNunchuk) {
         Memory::Write8(addr + kUDev, kDevFreestyle);
-        // WPADFSStatus: 8-bit stick (centre 128) and 10-bit Nunchuk accelerometer.
-        Memory::Write8(addr + kUFsStickX,
-                       static_cast<uint8_t>(std::clamp(128.0f + sample->stick[0] * 100.0f, 0.0f, 255.0f)));
-        Memory::Write8(addr + kUFsStickY,
-                       static_cast<uint8_t>(std::clamp(128.0f + sample->stick[1] * 100.0f, 0.0f, 255.0f)));
+        // WPADFSStatus: 10-bit Nunchuk accelerometer (0x2A..0x2E), then signed s8 stick (0x30..0x31, center 0).
         Memory::Write16(addr + kUFsAccX, RawAcc(-sample->nunchukAcc[0]));
         Memory::Write16(addr + kUFsAccY, RawAcc(sample->nunchukAcc[2]));
         Memory::Write16(addr + kUFsAccZ, RawAcc(-sample->nunchukAcc[1]));
+        Memory::Write8(addr + kUFsStickX,
+                       static_cast<uint8_t>(static_cast<int8_t>(
+                           std::lround(std::clamp(sample->stick[0] * 71.0f, -128.0f, 127.0f)))));
+        Memory::Write8(addr + kUFsStickY,
+                       static_cast<uint8_t>(static_cast<int8_t>(
+                           std::lround(std::clamp(sample->stick[1] * 71.0f, -128.0f, 127.0f)))));
         Memory::Write8(addr + kUFmt, kFmtFreestyleAccDpd);
     } else {
         Memory::Write8(addr + kUDev, kDevCore);
@@ -1137,7 +1177,7 @@ extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t co
     g_previousButtons[chan] = hold;
     g_previousClassicButtons[chan] = classicHold;
 
-    if (trigger != 0 || classicTrigger != 0) {
+    if ((trigger != 0 || classicTrigger != 0) && LogInputSamplesEnabled()) {
         std::fprintf(stderr,
                      "[input] sample core=%08x classic=%08x stick=(%.1f,%.1f)\n",
                      trigger, classicTrigger, input.left[0], input.left[1]);

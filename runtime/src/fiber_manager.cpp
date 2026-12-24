@@ -24,16 +24,21 @@ namespace Fiber {
 std::mutex GuestFiberManager::s_mutex;
 std::unordered_map<uint32_t, GuestFiber> GuestFiberManager::s_fibers;
 std::vector<void*> GuestFiberManager::s_fibersPendingDelete;
+static std::atomic<bool> s_hasPendingFiberDeletes{false};
 void* GuestFiberManager::s_schedulerFiber = nullptr;
 uint32_t GuestFiberManager::s_currentGuestThread = 0;
 bool GuestFiberManager::s_initialized = false;
 thread_local CpuContext* GuestFiberManager::s_cpuContext = nullptr;
 
 void GuestFiberManager::PurgePendingFibers() {
+    if (!s_hasPendingFiberDeletes.load(std::memory_order_acquire)) {
+        return;
+    }
     std::vector<void*> toDelete;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         toDelete.swap(s_fibersPendingDelete);
+        s_hasPendingFiberDeletes.store(false, std::memory_order_release);
     }
     std::vector<void*> stillRunning;
     for (void* f : toDelete) {
@@ -51,6 +56,7 @@ void GuestFiberManager::PurgePendingFibers() {
     if (!stillRunning.empty()) {
         std::lock_guard<std::mutex> lock(s_mutex);
         s_fibersPendingDelete.insert(s_fibersPendingDelete.end(), stillRunning.begin(), stillRunning.end());
+        s_hasPendingFiberDeletes.store(true, std::memory_order_release);
     }
 }
 
@@ -226,6 +232,14 @@ void GuestFiberManager::Shutdown() {
     }
     s_fibers.clear();
 
+    for (void* pending : s_fibersPendingDelete) {
+        if (pending && !HostContext::IsCurrent(pending)) {
+            HostContext::Destroy(pending);
+        }
+    }
+    s_fibersPendingDelete.clear();
+    s_hasPendingFiberDeletes.store(false, std::memory_order_release);
+
     if (s_schedulerFiber) {
         HostContext::ShutdownScheduler(s_schedulerFiber);
         s_schedulerFiber = nullptr;
@@ -342,6 +356,7 @@ void GuestFiberManager::ExitGuestThread(uint32_t guestThreadAddr, ThreadState fi
     if (it->second.fiber && !it->second.isSchedulerFiber) {
         if (HostContext::IsCurrent(it->second.fiber)) {
             s_fibersPendingDelete.push_back(it->second.fiber);
+            s_hasPendingFiberDeletes.store(true, std::memory_order_release);
         } else {
             HostContext::Destroy(it->second.fiber);
         }
@@ -362,11 +377,8 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
     const bool haveCallerContext = (cpu != nullptr);
     CpuContext targetContext{};
     bool haveTargetContext = false;
+    bool alreadyCurrentFiber = false;
 
-    if (cpu) {
-        callerContext = *cpu;
-    }
-    
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         
@@ -387,9 +399,10 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
         
         // Remember what thread we're switching from
         previousThread = s_currentGuestThread;
+        alreadyCurrentFiber = HostContext::IsCurrent(fiberHandle);
         
-        // Save current thread's CPU context if switching from a guest thread
-        if (s_currentGuestThread != 0 && cpu) {
+        // Save current thread's CPU context when switching to a different fiber or thread.
+        if (s_currentGuestThread != 0 && cpu && (!alreadyCurrentFiber || previousThread != guestThreadAddr)) {
             auto currentIt = s_fibers.find(s_currentGuestThread);
             if (currentIt != s_fibers.end()) {
                 currentIt->second.cpuContext = *cpu;
@@ -400,7 +413,8 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
         s_currentGuestThread = guestThreadAddr;
         it->second.state = ThreadState::RUNNING;
 
-        if (cpu) {
+        if (cpu && !alreadyCurrentFiber) {
+            callerContext = *cpu;
             targetContext = it->second.cpuContext;
             haveTargetContext = true;
         }
@@ -408,7 +422,7 @@ void GuestFiberManager::SwitchToThread(uint32_t guestThreadAddr, CpuContext* cpu
     
     // Check if we're already on the target fiber (e.g., switching to main thread
     // when we're already on the scheduler fiber)
-    if (HostContext::IsCurrent(fiberHandle)) {
+    if (alreadyCurrentFiber) {
         // Already executing on the target host fiber. This is common for the
         // default guest thread, which also owns the scheduler fiber. Keep the
         // live CPU context instead of restoring a possibly stale saved copy
@@ -645,6 +659,9 @@ void GuestFiberManager::FiberProc(void* param)
     cpu->srr0 = entryPoint;
 
     
+    // Hardware OSLoadContext runs rfi with srr1.EE=1 for freshly created threads.
+    OS__RestoreInterrupts_801a65d4(1);
+
     // Call the translated thread entry function
     const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(entryPoint);
     if (info) {
@@ -699,6 +716,11 @@ void GuestFiberManager::FiberProc(void* param)
         if (it != s_fibers.end()) {
             it->second.terminated = true;
             it->second.state = ThreadState::MORIBUND;
+            if (it->second.fiber && !it->second.isSchedulerFiber) {
+                s_fibersPendingDelete.push_back(it->second.fiber);
+                s_hasPendingFiberDeletes.store(true, std::memory_order_release);
+                it->second.fiber = nullptr;
+            }
         }
         s_currentGuestThread = 0;
     }

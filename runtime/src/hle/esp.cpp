@@ -69,10 +69,10 @@ PPC_NATIVE_OVERRIDE(80167224, ESP_CloseLib_stub, int32_t, (void), ());
 // Decompiled signature: int ESP_GetTitleId(undefined4 *param_1)
 extern "C" int32_t ESP_GetTitleId_stub(uint32_t outPtr)
 {
-    if (outPtr == 0) {
+    if (outPtr == 0 || !Memory::Contains(outPtr, 8)) {
         static bool logged = false;
-        ReportEspArgError(logged, "ESP_GetTitleId", "null output pointer, returning error");
-        return -0x3f9; // Same error as original for null
+        ReportEspArgError(logged, "ESP_GetTitleId", "invalid output pointer, returning error");
+        return -0x3f9; // Same error as original for null/invalid
     }
 
     // Write title ID (big-endian)
@@ -104,7 +104,14 @@ extern "C" int32_t ESP_GetDataDir_stub(uint32_t titleHi, uint32_t titleLo, uint3
     // Build the path: /title/XXXXXXXX/YYYYYYYY/data
     // This is what the game expects for its save data location
     char path[64];
-    std::sprintf(path, "/title/%08x/%08x/data", titleHi, titleLo);
+    const int written = std::snprintf(path, sizeof(path), "/title/%08x/%08x/data", titleHi, titleLo);
+    if (written <= 0 || static_cast<size_t>(written) >= sizeof(path) ||
+        !Memory::Contains(outPathPtr, static_cast<size_t>(written) + 1)) {
+        static bool loggedBounds = false;
+        ReportEspArgError(loggedBounds, "ESP_GetDataDir",
+                          "output pointer is outside guest memory, returning error");
+        return -0x3f9;
+    }
     
     // Copy path to game memory
     const char* src = path;

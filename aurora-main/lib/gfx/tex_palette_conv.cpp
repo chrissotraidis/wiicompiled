@@ -48,9 +48,11 @@ static constexpr std::string_view ShaderDirect = R"(
 @group(0) @binding(2) var tlut: texture_2d<f32>;
 
 @fragment fn fs_main(in: VertexOutput) -> @location(0) vec4f {
-    let texSize = vec2f(textureDimensions(src));
-    let coord = vec2i(floor(in.uv * texSize));
-    let idx = textureLoad(src, coord, 0).r;
+    let dims = vec2i(textureDimensions(src));
+    let coord = clamp(vec2i(floor(in.uv * vec2f(dims))), vec2i(0), max(dims - vec2i(1), vec2i(0)));
+    let rawIdx = textureLoad(src, coord, 0).r;
+    let maxIdx = max(i32(textureDimensions(tlut).x) - 1, 0);
+    let idx = clamp(rawIdx, 0, maxIdx);
     return textureLoad(tlut, vec2i(idx, 0), 0);
 }
 )"sv;
@@ -62,10 +64,12 @@ static constexpr std::string_view ShaderFromFloat8 = R"(
 @group(0) @binding(2) var tlut: texture_2d<f32>;
 
 @fragment fn fs_main(in: VertexOutput) -> @location(0) vec4f {
-    let texSize = vec2f(textureDimensions(src));
-    let coord = vec2i(floor(in.uv * texSize));
+    let dims = vec2i(textureDimensions(src));
+    let coord = clamp(vec2i(floor(in.uv * vec2f(dims))), vec2i(0), max(dims - vec2i(1), vec2i(0)));
     let r = textureLoad(src, coord, 0).r;
-    return textureLoad(tlut, vec2i(i32(r * 255.0), 0), 0);
+    let maxIdx = max(i32(textureDimensions(tlut).x) - 1, 0);
+    let idx = clamp(i32(r * 255.0 + 0.5), 0, maxIdx);
+    return textureLoad(tlut, vec2i(idx, 0), 0);
 }
 )"sv;
 
@@ -76,10 +80,12 @@ static constexpr std::string_view ShaderFromFloat4 = R"(
 @group(0) @binding(2) var tlut: texture_2d<f32>;
 
 @fragment fn fs_main(in: VertexOutput) -> @location(0) vec4f {
-    let texSize = vec2f(textureDimensions(src));
-    let coord = vec2i(floor(in.uv * texSize));
+    let dims = vec2i(textureDimensions(src));
+    let coord = clamp(vec2i(floor(in.uv * vec2f(dims))), vec2i(0), max(dims - vec2i(1), vec2i(0)));
     let r = textureLoad(src, coord, 0).r;
-    return textureLoad(tlut, vec2i(i32(r * 15.0), 0), 0);
+    let maxIdx = max(i32(textureDimensions(tlut).x) - 1, 0);
+    let idx = clamp(i32(r * 15.0 + 0.5), 0, maxIdx);
+    return textureLoad(tlut, vec2i(idx, 0), 0);
 }
 )"sv;
 

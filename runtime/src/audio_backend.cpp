@@ -3,9 +3,12 @@
 #include "runtime_log.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <vector>
 
 #include <SDL3/SDL_init.h>
 
@@ -46,7 +49,7 @@ bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channel
         m_stream = nullptr;
     }
 
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+    if (SDL_WasInit(SDL_INIT_AUDIO) == 0 && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         RT_LOG(RT_TAG_AUDIO) << "SDL_InitSubSystem(SDL_INIT_AUDIO) failed: " << SDL_GetError() << std::endl;
         return false;
     }
@@ -179,26 +182,17 @@ void AudioBackend::LogQueueTelemetryLocked(int queued, bool final) {
                          << QueueLimitBytesLocked() << " bytes" << std::endl;
 }
 
-bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
-    if (!data || bytes == 0) {
-        return false;
+namespace {
+void ConvertWiiAiStereoBE16ToLE16(const uint8_t* data, int16_t* dst, size_t frameCount) noexcept {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    (defined(__clang__) || defined(__GNUC__))
+    for (size_t frame = 0; frame < frameCount; ++frame) {
+        uint32_t word = 0;
+        std::memcpy(&word, data + frame * 4, sizeof(word));
+        word = __builtin_bswap32(word);
+        std::memcpy(dst + frame * 2, &word, sizeof(word));
     }
-
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_initialized || !m_stream) {
-        return false;
-    }
-
-    const size_t sampleCount = bytes / sizeof(int16_t);
-    if (sampleCount == 0) {
-        return false;
-    }
-
-    if (m_convertBuffer.size() < sampleCount) {
-        m_convertBuffer.resize(sampleCount);
-    }
-
-    const size_t frameCount = sampleCount / 2;
+#else
     for (size_t frame = 0; frame < frameCount; ++frame) {
         const size_t rightOffset = frame * 4;
         const size_t leftOffset = rightOffset + 2;
@@ -206,24 +200,53 @@ bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
                                static_cast<uint16_t>(data[rightOffset + 1]);
         const uint16_t left = static_cast<uint16_t>(data[leftOffset]) << 8 |
                               static_cast<uint16_t>(data[leftOffset + 1]);
-        m_convertBuffer[frame * 2] = static_cast<int16_t>(left);
-        m_convertBuffer[frame * 2 + 1] = static_cast<int16_t>(right);
+        dst[frame * 2] = static_cast<int16_t>(left);
+        dst[frame * 2 + 1] = static_cast<int16_t>(right);
+    }
+#endif
+}
+} // namespace
+
+bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
+    if (!data || bytes == 0) {
+        return false;
     }
 
-    const int lenBytes = static_cast<int>(frameCount * 2 * sizeof(int16_t));
+    const size_t sampleCount = bytes / sizeof(int16_t);
+    const size_t frameCount = sampleCount / 2;
+    if (frameCount == 0) {
+        return false;
+    }
+
+    std::array<int16_t, 2048> stackBuffer{};
+    std::vector<int16_t> heapBuffer;
+    int16_t* converted = stackBuffer.data();
+    const size_t stereoSamples = frameCount * 2;
+    if (stereoSamples > stackBuffer.size()) {
+        heapBuffer.resize(stereoSamples);
+        converted = heapBuffer.data();
+    }
+    ConvertWiiAiStereoBE16ToLE16(data, converted, frameCount);
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_initialized || !m_stream) {
+        return false;
+    }
+
+    const int lenBytes = static_cast<int>(stereoSamples * sizeof(int16_t));
     if (!QueueHasCapacityLocked(lenBytes)) {
         return true;
     }
-    if (!SDL_PutAudioStreamData(m_stream, m_convertBuffer.data(), lenBytes)) {
+    if (!SDL_PutAudioStreamData(m_stream, converted, lenBytes)) {
         RT_LOG(RT_TAG_AUDIO) << "SDL_PutAudioStreamData failed: " << SDL_GetError() << std::endl;
         return false;
     }
     m_submittedBytes += static_cast<uint64_t>(lenBytes);
     if (!m_reportedAudibleBlock) {
         const auto peak = std::max_element(
-            m_convertBuffer.begin(), m_convertBuffer.begin() + sampleCount,
+            converted, converted + stereoSamples,
             [](int16_t a, int16_t b) { return std::abs(static_cast<int>(a)) < std::abs(static_cast<int>(b)); });
-        if (peak != m_convertBuffer.begin() + sampleCount && *peak != 0) {
+        if (peak != converted + stereoSamples && *peak != 0) {
             m_reportedAudibleBlock = true;
             RT_LOG(RT_TAG_AUDIO) << "non-silent PCM reached host playback: peak="
                                  << std::abs(static_cast<int>(*peak))

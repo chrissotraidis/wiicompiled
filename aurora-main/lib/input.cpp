@@ -25,6 +25,7 @@ absl::flat_hash_map<Uint32, GameController> g_GameControllers;
 namespace {
 constexpr uint32_t kPortPreferencesMagic = SBIG('CPRT');
 constexpr uint32_t kPortPreferencesVersion = 3;
+constexpr uint32_t kPortPreferencesNewestReadable = 4;
 constexpr uint32_t kMaxPersistedStringLength = 256;
 
 enum class PortPreferenceState : uint8_t {
@@ -171,7 +172,7 @@ bool read_port_preferences_file(std::array<PortPreference, PAD_MAX_CONTROLLERS>&
   uint32_t magic = 0;
   uint32_t version = 0;
   bool ok = read_value(file, magic) && read_value(file, version) && magic == kPortPreferencesMagic &&
-            version >= 2 && version <= kPortPreferencesVersion;
+            version >= 2 && version <= kPortPreferencesNewestReadable;
 
   for (auto& preference : preferences) {
     uint8_t state = 0;
@@ -298,16 +299,45 @@ int32_t effective_player_index(const GameController& controller) {
   return player >= 0 ? player : controller.m_playerIndex;
 }
 
+void ensure_player_index(GameController& controller) noexcept;
+
+bool port_reserved(uint32_t port) {
+  const auto& preference = g_portPreferences[port];
+  switch (preference.state) {
+  case PortPreferenceState::Unset:
+    return false;
+  case PortPreferenceState::None:
+    return port != 0;
+  case PortPreferenceState::Controller:
+    return std::any_of(g_GameControllers.begin(), g_GameControllers.end(), [&](const auto& entry) {
+      return entry.second.m_controller != nullptr &&
+             identity_score(preference.identity, controller_identity(entry.second)) > 0;
+    });
+  }
+  return false;
+}
+
+void assign_free_ports() {
+  for (auto& [instance, controller] : g_GameControllers) {
+    (void)instance;
+    if (controller.m_controller == nullptr || effective_player_index(controller) >= 0) {
+      continue;
+    }
+    ensure_player_index(controller);
+  }
+}
+
 void apply_port_preferences() noexcept {
   ensure_port_preferences_loaded();
   if (!std::any_of(g_portPreferences.begin(), g_portPreferences.end(),
                    [](const auto& preference) { return preference.state != PortPreferenceState::Unset; })) {
+    assign_free_ports();
     return;
   }
 
   for (auto& [instance, controller] : g_GameControllers) {
     const int32_t player = effective_player_index(controller);
-    if (player >= 0 && player < PAD_MAX_CONTROLLERS && g_portPreferences[player].state != PortPreferenceState::Unset) {
+    if (player >= 0 && player < PAD_MAX_CONTROLLERS && port_reserved(static_cast<uint32_t>(player))) {
       // Keep SDL's default player assignment from taking explicitly configured ports
       assign_player_index(controller, -1);
     }
@@ -386,6 +416,7 @@ void apply_port_preferences() noexcept {
   if (upgraded) {
     save_port_preferences();
   }
+  assign_free_ports();
 }
 
 // SDL only hands out a player index when the device already had a gamepad mapping
@@ -402,7 +433,7 @@ void ensure_player_index(GameController& controller) noexcept {
   ensure_port_preferences_loaded();
   const auto claim = [&](bool skipConfiguredPorts) {
     for (int32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
-      if (skipConfiguredPorts && g_portPreferences[port].state != PortPreferenceState::Unset) {
+      if (skipConfiguredPorts && port_reserved(static_cast<uint32_t>(port))) {
         continue;
       }
       const bool taken = std::any_of(g_GameControllers.begin(), g_GameControllers.end(), [&](const auto& entry) {

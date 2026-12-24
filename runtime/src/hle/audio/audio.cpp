@@ -398,8 +398,8 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
         }
     } activeTickReset;
 
-    const double bytesPerSecond = static_cast<double>(sampleRate) * kAudioChannels * kBytesPerSample;
-    const double blockDuration = static_cast<double>(length) / bytesPerSecond;
+    double bytesPerSecond = static_cast<double>(sampleRate) * kAudioChannels * kBytesPerSample;
+    double blockDuration = static_cast<double>(length) / bytesPerSecond;
     if (blockDuration <= 0.0) {
         return;
     }
@@ -464,11 +464,20 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
 
         {
             std::lock_guard<std::mutex> lock(g_ai.mutex);
+            enabled = g_ai.enabled;
             startAddr = g_ai.startAddr;
             length = g_ai.length;
             callback = g_ai.callback;
             sampleRate = g_ai.sampleRate;
             g_ai.bytesLeft = g_ai.length;
+        }
+        if (!enabled || startAddr == 0 || length == 0 || sampleRate == 0) {
+            break;
+        }
+        bytesPerSecond = static_cast<double>(sampleRate) * kAudioChannels * kBytesPerSample;
+        blockDuration = static_cast<double>(length) / bytesPerSecond;
+        if (blockDuration <= 0.0) {
+            break;
         }
 
         if (++blocksCompleted >= kMaxBlocksPerTick) {
@@ -478,7 +487,7 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
 
     {
         std::lock_guard<std::mutex> lock(g_ai.mutex);
-        if (g_ai.length != 0) {
+        if (g_ai.enabled && g_ai.length != 0 && blockDuration > 0.0) {
             const double bytesRemaining = g_ai.length * (g_ai.accumulatorSeconds / blockDuration);
             if (bytesRemaining < static_cast<double>(g_ai.length)) {
                 g_ai.bytesLeft = g_ai.length - static_cast<uint32_t>(bytesRemaining);
