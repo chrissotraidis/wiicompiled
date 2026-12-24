@@ -12,6 +12,12 @@
 
 #include <tracy/Tracy.hpp>
 
+namespace aurora::gfx {
+bool get_pipeline_raw(PipelineRef ref, WGPURenderPipeline& main, WGPURenderPipeline& prepass);
+void bind_uniform_bind_group(uint32_t offset, const wgpu::RenderPassEncoder& pass);
+void bind_index_buffer_u16(const wgpu::RenderPassEncoder& pass);
+}
+
 namespace aurora::gx {
 
 gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::RenderTargetLayout& layout) {
@@ -60,38 +66,40 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
 }
 
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
-  gfx::CompiledPipeline pipeline;
-  if (!gfx::get_pipeline(data.pipeline, pipeline)) {
+  WGPURenderPipeline mainPipeline = nullptr;
+  WGPURenderPipeline prepassPipeline = nullptr;
+  if (!gfx::get_pipeline_raw(data.pipeline, mainPipeline, prepassPipeline)) {
     return;
   }
-  const auto& resources = gfx::detail::resources();
   pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
   uint32_t uniformOffset = data.uniformRange.offset;
   if (const int slot = g_interpolationEncodeSlot; slot >= 0 && data.interpUniformBase != UINT32_MAX) {
     uniformOffset = data.interpUniformBase + static_cast<uint32_t>(slot) * gfx::align_uniform(data.uniformRange.size);
   }
-  const std::array offsets{uniformOffset};
-  pass.SetBindGroup(1, resources.uniformBindGroup, offsets.size(), offsets.data());
+  gfx::bind_uniform_bind_group(uniformOffset, pass);
   if (data.bindGroups.textureBindGroup) {
-    pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));
+    gfx::bind_texture_bind_group(data.bindGroups.textureBindGroup, pass);
   }
-  pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16, data.idxRange.offset, data.idxRange.size);
+  uint32_t firstIndex = 0;
+  if (data.indexCount != 0) {
+    gfx::bind_index_buffer_u16(pass);
+    firstIndex = static_cast<uint32_t>(data.idxRange.offset / sizeof(uint16_t));
+  }
   if (data.dstAlpha != UINT32_MAX) {
-    const wgpu::Color color{0.f, 0.f, 0.f, data.dstAlpha / 255.f};
-    pass.SetBlendConstant(&color);
+    gfx::set_dst_alpha_blend_constant(data.dstAlpha, pass);
   }
   const auto draw = [&] {
     if (data.indexCount == 0) {
       pass.Draw(data.vtxCount, data.instanceCount);
     } else {
-      pass.DrawIndexed(data.indexCount, data.instanceCount);
+      pass.DrawIndexed(data.indexCount, data.instanceCount, firstIndex);
     }
   };
-  if (pipeline.prepass) {
-    gfx::bind_pipeline(pipeline.prepass, pass);
+  if (prepassPipeline != nullptr) {
+    gfx::bind_pipeline(prepassPipeline, pass);
     draw();
   }
-  gfx::bind_pipeline(pipeline.main, pass);
+  gfx::bind_pipeline(mainPipeline, pass);
   draw();
 }
 

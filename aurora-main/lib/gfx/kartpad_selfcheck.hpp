@@ -27,13 +27,31 @@ namespace aurora::gfx::kartpad_selfcheck {
 // Character draws smaller than this are pieces (eyes, buckles) that cover too few pixels to judge.
 inline constexpr uint32_t MinVertices = 64;
 
+// CPU-evaluated clip-space bounds for the checked draw (logged when all GPU copies draw nothing, #104/#301).
+struct CpuBounds {
+  uint32_t sampled = 0;
+  uint32_t valid = 0;
+  uint32_t inFrustum = 0;
+  uint8_t firstPnMtx = 0;
+  float minX = 0.f;
+  float maxX = 0.f;
+  float minY = 0.f;
+  float maxY = 0.f;
+  float minZ = 0.f;
+  float maxZ = 0.f;
+};
+
 // Record side (game thread). True when the next large skinned draw should be checked; such a
 // draw is then kept out of merging so the whole model is compared.
 bool wanted() noexcept;
+// True after a previous attempt drew zero pixels on all copies, requesting the extra 3-pass
+// geometry isolation diagnostic (no-cull/depth-always, first-bone, small-UBO) on retry.
+bool need_geometry_diag() noexcept;
 // Stores the draws and places a marker right after the real draw in this frame's commands.
-// `constant` is the optional constant-lookup copy.
+// `constant` is the optional constant-lookup copy; `diag*` are optional geometry-isolation copies.
 void record(const gx::DrawData& main, const gx::DrawData& twin, const gx::DrawData* constant, bool mainRepacked,
-            uint32_t vertices);
+            uint32_t vertices, const gx::DrawData* diagNoCull = nullptr, const gx::DrawData* diagFirstBone = nullptr,
+            const gx::DrawData* diagSmallUbo = nullptr, const CpuBounds* cpuBounds = nullptr);
 // Test hook: whether the twin's vertices should be corrupted.
 bool break_twin() noexcept;
 // Logs (once) why a wanted draw could not be checked; the next eligible draw tries again.

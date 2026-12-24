@@ -11,7 +11,9 @@ namespace aurora::gfx {
 namespace {
 Module Log("aurora::gfx");
 
-constexpr u32 div_ceil(u32 value, u32 divisor) noexcept { return (value + divisor - 1) / divisor; }
+constexpr uint64_t div_ceil(uint32_t value, uint32_t divisor) noexcept {
+  return (static_cast<uint64_t>(value) + divisor - 1ull) / divisor;
+}
 } // namespace
 
 TextureFormatInfo format_info(wgpu::TextureFormat format) noexcept {
@@ -80,6 +82,9 @@ TextureFormatInfo format_info(wgpu::TextureFormat format) noexcept {
 }
 
 uint64_t calc_texture_size(wgpu::TextureFormat format, u32 width, u32 height, u32 mips) noexcept {
+  if (width == 0 || height == 0 || mips == 0 || mips > 32u) {
+    return 0;
+  }
   const auto info = format_info(format);
   uint64_t total = 0;
   for (uint32_t mip = 0; mip < mips; ++mip) {
@@ -87,7 +92,17 @@ uint64_t calc_texture_size(wgpu::TextureFormat format, u32 width, u32 height, u3
     const uint32_t mipHeight = std::max(height >> mip, 1u);
     const uint64_t widthBlocks = div_ceil(mipWidth, info.blockWidth);
     const uint64_t heightBlocks = div_ceil(mipHeight, info.blockHeight);
-    const uint64_t mipBytes = widthBlocks * heightBlocks * info.blockSize;
+    if (widthBlocks > UINT64_MAX / heightBlocks) {
+      return 0;
+    }
+    const uint64_t blocks = widthBlocks * heightBlocks;
+    if (blocks > UINT64_MAX / info.blockSize) {
+      return 0;
+    }
+    const uint64_t mipBytes = blocks * info.blockSize;
+    if (mipBytes > UINT64_MAX - total) {
+      return 0;
+    }
     total += mipBytes;
   }
   return total;

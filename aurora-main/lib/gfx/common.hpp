@@ -98,7 +98,9 @@ class ByteBuffer {
 public:
   ByteBuffer() noexcept = default;
   explicit ByteBuffer(size_t size) noexcept
-  : m_data(static_cast<uint8_t*>(calloc(1, size))), m_length(size), m_capacity(size) {}
+  : m_data(size > 0 ? static_cast<uint8_t*>(calloc(1, size)) : nullptr),
+    m_length(m_data != nullptr ? size : 0),
+    m_capacity(m_data != nullptr ? size : 0) {}
   explicit ByteBuffer(uint8_t* data, size_t size) noexcept : m_data(data), m_capacity(size), m_owned(false) {}
   ~ByteBuffer() noexcept {
     if (m_data != nullptr && m_owned) {
@@ -113,6 +115,9 @@ public:
     rhs.m_owned = true;
   }
   ByteBuffer& operator=(ByteBuffer&& rhs) noexcept {
+    if (this == &rhs) {
+      return *this;
+    }
     if (m_data != nullptr && m_owned) {
       free(m_data);
     }
@@ -136,8 +141,13 @@ public:
   [[nodiscard]] bool empty() const noexcept { return m_length == 0; }
 
   void append(const void* data, size_t size) {
+    if (size > SIZE_MAX - m_length) {
+      abort();
+    }
     resize(m_length + size, false);
-    memcpy(m_data + m_length, data, size);
+    if (size > 0) {
+      memcpy(m_data + m_length, data, size);
+    }
     m_length += size;
   }
 
@@ -147,6 +157,9 @@ public:
   }
 
   void append_zeroes(size_t size) {
+    if (size > SIZE_MAX - m_length) {
+      abort();
+    }
     resize(m_length + size, true);
     m_length += size;
   }
@@ -154,6 +167,9 @@ public:
   // Extend the buffer without clearing the new bytes. Only for callers that overwrite the whole
   // region: the mapped staging buffers are megabytes of write-combine memory.
   void append_uninitialized(size_t size) {
+    if (size > SIZE_MAX - m_length) {
+      abort();
+    }
     resize(m_length + size, false);
     m_length += size;
   }
@@ -195,11 +211,11 @@ private:
     }
     const size_t zeroBegin = m_length;
     if (m_data == nullptr) {
-      if (zeroed) {
-        m_data = static_cast<uint8_t*>(calloc(1, size));
-      } else {
-        m_data = static_cast<uint8_t*>(malloc(size));
+      uint8_t* allocated = static_cast<uint8_t*>(zeroed ? calloc(1, size) : malloc(size));
+      if (allocated == nullptr) {
+        abort();
       }
+      m_data = allocated;
       m_owned = true;
       m_capacity = size;
       // calloc already cleared the whole allocation.
@@ -211,10 +227,14 @@ private:
       }
       // Exponential expansion to avoid O(n^2) time complexity.
       size_t capacity = size;
-      if (capacity < m_capacity * 2) {
+      if (m_capacity <= SIZE_MAX / 2 && capacity < m_capacity * 2) {
         capacity = m_capacity * 2;
       }
-      m_data = static_cast<uint8_t*>(realloc(m_data, capacity));
+      uint8_t* grown = static_cast<uint8_t*>(realloc(m_data, capacity));
+      if (grown == nullptr) {
+        abort();
+      }
+      m_data = grown;
       m_capacity = capacity;
     }
     if (zeroed && size > zeroBegin) {

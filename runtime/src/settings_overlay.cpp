@@ -180,6 +180,7 @@ constexpr std::array<const char*, PAD_BUTTON_COUNT> kWiimoteNunchukPreset = {
     "back",          // Z: Minus
     "unmapped",      // L: Nunchuk Z arrives on the left-trigger axis
     "south",         // R: Wii Remote B / drift
+    "dpad_up", "dpad_down", "dpad_left", "dpad_right",
 };
 
 // PlayStation layout: bumpers drive the GC triggers, Z moves to Create/Share.
@@ -917,6 +918,9 @@ void DrawControllerSettings() {
     if (ImGui::Button("Wii Remote + Nunchuk (Experimental)")) {
         const uint32_t port = static_cast<uint32_t>(g_controllerPort);
         for (size_t i = 0; i < kControllerButtons.size(); ++i) {
+            if (kWiimoteNunchukPreset[i] == nullptr) {
+                continue;
+            }
             if (const NativeButtonItem* native = FindNativeButton(kWiimoteNunchukPreset[i])) {
                 PADSetButtonMapping(port,
                     PADButtonMapping{native->nativeButton, kControllerButtons[i].padButton});

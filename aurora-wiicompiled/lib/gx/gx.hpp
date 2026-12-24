@@ -330,6 +330,7 @@ struct GXState {
     u32 height = 0;
     GXPixelFmt pixelFormat = GX_PF_RGB8_Z24;
     uint64_t producedFrame = 0;
+    uint64_t lastUsedFrame = 0;
     // Frames in a row this copy has been produced; resets after a gap.
     u32 consecutiveFrames = 0;
 
@@ -361,13 +362,15 @@ struct GXState {
   GXPixelFmt pixelFmt = GX_PF_RGB8_Z24;
   GXZFmt16 zFmt = GX_ZC_LINEAR;
   bool zCompLocBeforeTex = false;
-  u32 dstAlpha; // u8; UINT32_MAX = disabled
+  u32 dstAlpha = UINT32_MAX; // u8; UINT32_MAX = disabled
   AlphaCompare alphaCompare;
   std::array<Vec4<float>, MaxTevRegs> colorRegs;
   std::array<Vec4<float>, GX_MAX_KCOLOR> kcolors;
   std::array<ColorChannelConfig, MaxColorChannels> colorChannelConfig;
   std::array<ColorChannelState, MaxColorChannels> colorChannelState;
   std::array<Light, GX::MaxLights> lights;
+  std::array<Light, GX::MaxLights> preparedLights;
+  bool preparedLightsDirty = true;
   std::array<TevStage, MaxTevStages> tevStages;
   std::array<GXTexObj_, MaxTextures> loadedTextures;
   std::array<GXTlutObj_, MaxTluts> loadedTluts;

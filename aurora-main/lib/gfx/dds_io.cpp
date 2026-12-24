@@ -73,18 +73,25 @@ bool write_binary_file(const std::filesystem::path& path, ArrayRef<uint8_t> data
   return static_cast<bool>(out);
 }
 
+constexpr size_t kMaxDdsFileBytes = 128u * 1024u * 1024u;
+constexpr uint32_t kMaxDdsDimension = 8192u;
+
 std::optional<ByteBuffer> read_binary_file(const std::filesystem::path& path) noexcept {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) {
     return std::nullopt;
   }
 
-  const auto size = static_cast<size_t>(file.tellg());
-  if (size == 0) {
+  const std::streampos end = file.tellg();
+  if (end <= 0 || static_cast<uint64_t>(end) > kMaxDdsFileBytes) {
     return std::nullopt;
   }
+  const auto size = static_cast<size_t>(end);
 
   ByteBuffer bytes{size};
+  if (bytes.data() == nullptr) {
+    return std::nullopt;
+  }
   file.seekg(0, std::ios::beg);
   file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
   if (!file) {
@@ -98,7 +105,8 @@ bool validate_dds_header(const DDSHeader& header) noexcept {
   if (header.size != sizeof(DDSHeader) || header.ddspf.size != sizeof(DDSPixelFormat)) {
     return false;
   }
-  if (header.width == 0 || header.height == 0) {
+  if (header.width == 0 || header.height == 0 ||
+      header.width > kMaxDdsDimension || header.height > kMaxDdsDimension) {
     return false;
   }
   if ((header.caps2 & (0x00000200 | 0x00200000)) != 0) { // Unsupported
@@ -144,12 +152,13 @@ std::optional<ParsedDDSLayout> resolve_dds_layout(ArrayRef<uint8_t> bytes, const
       if (bytes.size() < out.dataOffset + sizeof(DDSHeaderDX10)) {
         return std::nullopt;
       }
-      const auto* dx10 = reinterpret_cast<const DDSHeaderDX10*>(bytes.data() + out.dataOffset);
+      DDSHeaderDX10 dx10{};
+      std::memcpy(&dx10, bytes.data() + out.dataOffset, sizeof(dx10));
       out.dataOffset += sizeof(DDSHeaderDX10);
-      if (dx10->resourceDimension != 3 || dx10->arraySize != 1) {
+      if (dx10.resourceDimension != 3 || dx10.arraySize != 1) {
         return std::nullopt;
       }
-      const auto format = resolve_dx10_format(dx10->dxgiFormat);
+      const auto format = resolve_dx10_format(dx10.dxgiFormat);
       if (!format.has_value()) {
         return std::nullopt;
       }
@@ -182,33 +191,39 @@ std::optional<ConvertedTexture> parse_dds_bytes(ArrayRef<uint8_t> bytes) noexcep
     return std::nullopt;
   }
 
-  const uint32_t magic = *reinterpret_cast<const uint32_t*>(bytes.data());
+  uint32_t magic = 0;
+  std::memcpy(&magic, bytes.data(), sizeof(magic));
   if (magic != kDDSMagic) {
     return std::nullopt;
   }
 
-  const auto* header = reinterpret_cast<const DDSHeader*>(bytes.data() + sizeof(uint32_t));
-  if (!validate_dds_header(*header)) {
+  DDSHeader header{};
+  std::memcpy(&header, bytes.data() + sizeof(uint32_t), sizeof(header));
+  if (!validate_dds_header(header)) {
     return std::nullopt;
   }
 
-  const auto parsedLayout = resolve_dds_layout(bytes, *header);
+  const auto parsedLayout = resolve_dds_layout(bytes, header);
   if (!parsedLayout.has_value()) {
     return std::nullopt;
   }
 
   const uint32_t mipCount = 1u;
-  const auto expectedSize = calc_texture_size(parsedLayout->format, header->width, header->height, mipCount);
-  if (expectedSize == 0 || parsedLayout->dataOffset + expectedSize > bytes.size()) {
+  const auto expectedSize = calc_texture_size(parsedLayout->format, header.width, header.height, mipCount);
+  if (expectedSize == 0 || expectedSize > SIZE_MAX || parsedLayout->dataOffset > bytes.size() ||
+      static_cast<size_t>(expectedSize) > bytes.size() - parsedLayout->dataOffset) {
     return std::nullopt;
   }
 
-  ByteBuffer data{expectedSize};
-  std::memcpy(data.data(), bytes.data() + parsedLayout->dataOffset, expectedSize);
+  ByteBuffer data{static_cast<size_t>(expectedSize)};
+  if (data.data() == nullptr) {
+    return std::nullopt;
+  }
+  std::memcpy(data.data(), bytes.data() + parsedLayout->dataOffset, data.size());
   return ConvertedTexture{
       .format = parsedLayout->format,
-      .width = header->width,
-      .height = header->height,
+      .width = header.width,
+      .height = header.height,
       .mips = mipCount,
       .data = std::move(data),
   };

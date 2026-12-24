@@ -48,7 +48,7 @@ uint32_t ReadThroughPointer(uint32_t pointer, uint32_t offset, uint32_t fallback
         return fallback;
     }
     const uint32_t base = Memory::Read32(pointer);
-    if (base == 0 || !Memory::Contains(base + offset, 4)) {
+    if (base == 0 || base > 0xFFFFFFFFu - offset || !Memory::Contains(base + offset, 4)) {
         return fallback;
     }
     return Memory::Read32(base + offset);
@@ -86,7 +86,8 @@ extern "C" __attribute__((visibility("default"))) void RuntimeFrameRateLockHook(
     const bool enabled = g_enabled.load(std::memory_order_relaxed);
     const uint32_t requested = ctx->gpr[4];
     const uint32_t scene = ctx->gpr[3];
-    const uint32_t scene_kind = Memory::Contains(scene + kSceneKindOffset, 4)
+    const uint32_t scene_kind = (scene != 0 && scene <= 0xFFFFFFFFu - kSceneKindOffset &&
+                                 Memory::Contains(scene + kSceneKindOffset, 4))
                                     ? Memory::Read32(scene + kSceneKindOffset)
                                     : 0xFFFFFFFFu;
     bool forced = false;

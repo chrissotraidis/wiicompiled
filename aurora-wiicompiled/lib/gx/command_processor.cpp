@@ -495,7 +495,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       continue;
     }
     auto& array = state.arrays[i];
-    if (array.cachedRange.size == 0) {
+    if (array.cachedRange.size == 0 && array.data != nullptr && array.size > 0) {
       array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
     }
     immediates.arrayStart[i - GX_VA_POS] = array.cachedRange.offset;
@@ -823,6 +823,7 @@ void handle_aurora(ByteReader& reader) noexcept {
 	slot.tlutObjId = 0;
 	slot.tlutDataVersion = 0;
 	slot.flags = 0;
+	texture::invalidate_bindings();
 	g_gxState.dirty |= DirtyTextures;
   } else if (subCmd == GX_AURORA_LOAD_TEXOBJ) {
     const auto texMapId = reader.read<u8>();

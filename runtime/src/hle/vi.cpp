@@ -81,16 +81,48 @@ struct PerformanceHintApi {
     using GetManager = void* (*)();
     using CreateSession = void* (*)(void*, const int32_t*, size_t, int64_t);
     using ReportActual = int (*)(void*, int64_t);
+    using UpdateTarget = int (*)(void*, int64_t);
+    using SetThreads = int (*)(void*, const int32_t*, size_t);
     GetManager getManager = nullptr;
     CreateSession createSession = nullptr;
     ReportActual reportActual = nullptr;
+    UpdateTarget updateTarget = nullptr;
+    SetThreads setThreads = nullptr;
     void* session = nullptr;
     bool attempted = false;
+    bool helpersAttached = false;
+    uint32_t framesSinceInit = 0;
+    int64_t lastTargetNanos = 0;
     int64_t lastReportNanos = -1;
 };
 
+static std::vector<int32_t> CollectPerfHintThreads(std::string& helperNames) {
+    std::vector<int32_t> threads{static_cast<int32_t>(gettid())};
+    helperNames.clear();
+    if (DIR* tasks = opendir("/proc/self/task")) {
+        while (const dirent* entry = readdir(tasks)) {
+            const int32_t tid = static_cast<int32_t>(std::atoi(entry->d_name));
+            if (tid <= 0 || tid == threads.front()) continue;
+            char name[32] = {};
+            const std::string path = std::string("/proc/self/task/") + entry->d_name + "/comm";
+            if (FILE* comm = std::fopen(path.c_str(), "r")) {
+                if (std::fgets(name, sizeof(name), comm) && std::strncmp(name, "Aurora ", 7) == 0) {
+                    threads.push_back(tid);
+                    name[std::strcspn(name, "\n")] = '\0';
+                    if (!helperNames.empty()) helperNames += ", ";
+                    helperNames += name;
+                }
+                std::fclose(comm);
+            }
+        }
+        closedir(tasks);
+    }
+    return threads;
+}
+
 void ReportGameThreadFrameWork(uint64_t intervalNanos) {
     static PerformanceHintApi api;
+    const int64_t target = intervalNanos != 0 ? static_cast<int64_t>(intervalNanos) : 16666667LL;
     if (!api.attempted) {
         api.attempted = true;
         if (void* library = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL)) {
@@ -100,37 +132,25 @@ void ReportGameThreadFrameWork(uint64_t intervalNanos) {
                 dlsym(library, "APerformanceHint_createSession"));
             api.reportActual = reinterpret_cast<PerformanceHintApi::ReportActual>(
                 dlsym(library, "APerformanceHint_reportActualWorkDuration"));
+            api.updateTarget = reinterpret_cast<PerformanceHintApi::UpdateTarget>(
+                dlsym(library, "APerformanceHint_updateTargetWorkDuration"));
+            api.setThreads = reinterpret_cast<PerformanceHintApi::SetThreads>(
+                dlsym(library, "APerformanceHint_setThreads"));
         }
         void* manager = api.getManager && api.createSession && api.reportActual ? api.getManager() : nullptr;
         // The frame's critical path also runs on Aurora's helper threads (the beta engine's GX FIFO
-        // processor and render worker), so they join the session and get the same clock boost.
-        std::vector<int32_t> threads{static_cast<int32_t>(gettid())};
+        // processor and render worker, and Classic's Aurora Frame/Present threads), so they join the
+        // session and get the same clock boost.
         std::string helperNames;
-        if (DIR* tasks = opendir("/proc/self/task")) {
-            while (const dirent* entry = readdir(tasks)) {
-                const int32_t tid = static_cast<int32_t>(std::atoi(entry->d_name));
-                if (tid <= 0 || tid == threads.front()) continue;
-                char name[32] = {};
-                const std::string path = std::string("/proc/self/task/") + entry->d_name + "/comm";
-                if (FILE* comm = std::fopen(path.c_str(), "r")) {
-                    if (std::fgets(name, sizeof(name), comm) && std::strncmp(name, "Aurora ", 7) == 0) {
-                        threads.push_back(tid);
-                        name[std::strcspn(name, "\n")] = '\0';
-                        if (!helperNames.empty()) helperNames += ", ";
-                        helperNames += name;
-                    }
-                    std::fclose(comm);
-                }
-            }
-            closedir(tasks);
-        }
-        const int64_t target = intervalNanos != 0 ? static_cast<int64_t>(intervalNanos) : 16666667LL;
+        std::vector<int32_t> threads = CollectPerfHintThreads(helperNames);
         api.session = manager ? api.createSession(manager, threads.data(), threads.size(), target) : nullptr;
         if (!api.session && manager && threads.size() > 1) {
             api.session = api.createSession(manager, threads.data(), 1, target);
             threads.resize(1);
             helperNames.clear();
         }
+        api.helpersAttached = threads.size() > 1;
+        api.lastTargetNanos = target;
         __android_log_print(ANDROID_LOG_INFO, "KartPadPerfHint",
                             "game thread hint session %s (target_ns=%lld, threads=%zu, reports frame wall time)",
                             api.session ? "active" : "unavailable", static_cast<long long>(target), threads.size());
@@ -142,6 +162,20 @@ void ReportGameThreadFrameWork(uint64_t intervalNanos) {
                 helperNames.empty() ? "" : " (", helperNames.c_str(), helperNames.empty() ? "" : ")");
     }
     if (!api.session) return;
+    if (api.updateTarget && target > 0 && target != api.lastTargetNanos) {
+        if (api.updateTarget(api.session, target) == 0) {
+            api.lastTargetNanos = target;
+        }
+    }
+    if (!api.helpersAttached && api.setThreads && ++api.framesSinceInit == 60) {
+        std::string helperNames;
+        std::vector<int32_t> threads = CollectPerfHintThreads(helperNames);
+        if (threads.size() > 1 && api.setThreads(api.session, threads.data(), threads.size()) == 0) {
+            api.helpersAttached = true;
+            RT_LOGF("perf", "Performance hint session attached %zu helper thread(s) (%s)\n",
+                    threads.size() - 1, helperNames.c_str());
+        }
+    }
     // Report the frame's wall-clock work: time since the previous frame minus the pacing sleep.
     // Thread CPU time alone hides waits on the helper threads, so a frame that took 20 ms could be
     // reported as 13 ms and the OS would keep the cores slow.
@@ -292,8 +326,9 @@ void SleepPreciselyUntilImpl(Clock::time_point deadline, bool finishWithSpin,
     if (now >= deadline) {
         return;
     }
+    const bool shouldSleepFirst = !finishWithSpin || deadline - now > spinWindow;
     const auto timerDeadline =
-        finishWithSpin && deadline - now > spinWindow ? deadline - spinWindow : deadline;
+        finishWithSpin && shouldSleepFirst ? deadline - spinWindow : deadline;
 #if defined(_WIN32)
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -308,7 +343,7 @@ void SleepPreciselyUntilImpl(Clock::time_point deadline, bool finishWithSpin,
         }
     };
     static thread_local HighResolutionTimer timer;
-    if (timer.handle != nullptr) {
+    if (shouldSleepFirst && timer.handle != nullptr) {
         const auto remaining100ns =
             std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(timerDeadline - now);
         LARGE_INTEGER due{};
@@ -325,7 +360,7 @@ void SleepPreciselyUntilImpl(Clock::time_point deadline, bool finishWithSpin,
         std::this_thread::sleep_until(deadline);
         return;
     }
-    if (Clock::now() < timerDeadline) {
+    if (shouldSleepFirst && Clock::now() < timerDeadline) {
         std::this_thread::sleep_until(timerDeadline);
     }
     // This runs only for the final fraction of a VI interval. Do not yield the
@@ -334,6 +369,10 @@ void SleepPreciselyUntilImpl(Clock::time_point deadline, bool finishWithSpin,
     while (Clock::now() < deadline) {
 #if defined(_WIN32)
         YieldProcessor();
+#elif defined(__aarch64__) || defined(__arm__)
+        asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        asm volatile("pause" ::: "memory");
 #endif
     }
 }
@@ -464,9 +503,12 @@ static bool s_wasBlack = false; // retrace context only
 void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool serviceAurora) {
     // Prevent re-entry - this can happen if OSWakeupThread triggers SelectThread
     // which goes idle and calls ProcessTimerEvents again
-    if (s_inAdvanceRetrace.exchange(true)) {
+    if (s_inAdvanceRetrace.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    struct RetraceGuard {
+        ~RetraceGuard() { s_inAdvanceRetrace.store(false, std::memory_order_release); }
+    } retraceGuard;
     
     uint32_t preCb = 0;
     uint32_t postCb = 0;
@@ -551,8 +593,8 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         if (postCb) {
             // Guard: only invoke callback if sSystem is initialized
             // The callback dereferences sSystem which must be non-null
-            uint32_t sSystemPtr = Memory::Read32(kEggSSystemAddr);
-            if (sSystemPtr != 0) {
+            uint32_t sSystemPtr = 0;
+            if (Memory::TryRead32(kEggSSystemAddr, sSystemPtr) && sSystemPtr != 0) {
                 InvokeIndirectCpu(postCb, ctx);
             }
         }
@@ -596,8 +638,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         }
     }
 
-    // Clear re-entry guard
-    s_inAdvanceRetrace.store(false);
+    // Re-entry guard is cleared automatically by retraceGuard on all exit paths.
 }
 
 bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
@@ -654,6 +695,16 @@ void VI_HLE_PollRetrace(CpuContext* ctx) {
 void VI_HLE_ProcessRetracesDeferred(int maxToProcess) {
     if (maxToProcess <= 0 || !OS_HLE_InterruptsEnabled()) {
         return;
+    }
+
+    // Fast path: avoid copying ~1 KB CpuContext and toggling guest scheduler
+    // disable count when no retrace deadline has arrived yet.
+    {
+        const auto now = Clock::now();
+        std::lock_guard<std::mutex> lock(g_viMutex);
+        if (!g_vi.initialized || now < g_vi.lastRetrace + g_vi.retraceInterval) {
+            return;
+        }
     }
 
     // This entry point runs from the middle of an arbitrary translated function
@@ -1179,7 +1230,7 @@ extern "C" void VIGetCurrentLine_HLE_801bac48(CpuContext* ctx)
     const auto now = Clock::now();
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - last);
     uint32_t line = 0;
-    if (interval.count() > 0 && height > 0) {
+    if (elapsed.count() > 0 && interval.count() > 0 && height > 0) {
         const uint64_t scaled = static_cast<uint64_t>(elapsed.count()) * height;
         line = static_cast<uint32_t>(std::min<uint64_t>(height - 1, scaled / interval.count()));
     }

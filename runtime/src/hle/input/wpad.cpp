@@ -69,10 +69,12 @@ void InvokeWpadCallback(uint32_t callback, uint32_t chan, int32_t result)
     if (!TranslatedFunctionRegistry::FindByAddressPtr(callback)) {
         return;
     }
-    auto& cpu = GetPersistentCpuContext();
-    cpu.gpr[3] = chan;
-    cpu.gpr[4] = static_cast<uint32_t>(result);
-    InvokeIndirectCpu(callback, &cpu);
+    CpuContext* active = g_currentCpuContext ? g_currentCpuContext : &GetPersistentCpuContext();
+    CpuContext callbackCpu = *active;
+    callbackCpu.gpr[3] = chan;
+    callbackCpu.gpr[4] = static_cast<uint32_t>(result);
+    CpuContextScope scope(&callbackCpu);
+    InvokeIndirectCpu(callback, &callbackCpu);
 }
 
 int32_t InitializeWpadLibrary()
@@ -154,8 +156,9 @@ extern "C" int32_t WPADSetDataFormat_HLE(uint32_t chan, int32_t format)
         return WpadContract::kErrorNotReady;
     }
     (void)format;
-    return KPAD_IsKeyboardChannelConnected(chan) ? kStatusOk :
-                                                  WpadContract::kErrorNoController;
+    return (WiiRemoteInput::IsRemoteChannel(chan) || KPAD_IsKeyboardChannelConnected(chan))
+               ? kStatusOk
+               : WpadContract::kErrorNoController;
 }
 PPC_NATIVE_OVERRIDE(801C0B9C, WPADSetDataFormat_HLE, int32_t, (uint32_t chan, int32_t format), (chan, format));
 
@@ -182,7 +185,7 @@ extern "C" int32_t WPADProbe_HLE(uint32_t chan, uint32_t typePtr)
     // the joystick after a swap.
     const WiiRemoteInput::Kind kind = WiiRemoteInput::EffectiveKind(chan);
     if (WiiRemoteInput::IsRemoteChannel(chan)) {
-        if (typePtr != 0) {
+        if (typePtr != 0 && Memory::Contains(typePtr, 4)) {
             uint32_t type = WpadContract::kExtensionCore;
             if (kind == WiiRemoteInput::Kind::RemoteWithNunchuk) type = 1u;
             if (kind == WiiRemoteInput::Kind::RemoteWithClassic) type = 2u;
@@ -190,7 +193,7 @@ extern "C" int32_t WPADProbe_HLE(uint32_t chan, uint32_t typePtr)
         }
         return kStatusOk;
     }
-    if (typePtr != 0) {
+    if (typePtr != 0 && Memory::Contains(typePtr, 4)) {
         Memory::Write32(typePtr, WpadContract::kExtensionClassic);
     }
     return KPAD_IsKeyboardChannelConnected(chan) ? kStatusOk :
@@ -222,14 +225,16 @@ extern "C" int32_t WPADGetInfoAsync_HLE(uint32_t chan, uint32_t infoPtr, uint32_
         return CompleteWpadRequest(chan, callback, WpadContract::kErrorBadChannel);
     }
 
-    if (!KPAD_IsKeyboardChannelConnected(chan)) {
+    if (!WiiRemoteInput::IsRemoteChannel(chan) && !KPAD_IsKeyboardChannelConnected(chan)) {
         return CompleteWpadRequest(chan, callback, WpadContract::kErrorNoController);
     }
-    if (infoPtr != 0) {
+    if (infoPtr != 0 && Memory::Contains(infoPtr, 24)) {
         // WPADInfo is 24 bytes in the Revolution SDK. A zeroed core-remote
         // report with a full battery is sufficient for the menu connection path.
-        std::memset(Memory::GetPointer(infoPtr, 24), 0, 24);
-        Memory::Write32(infoPtr, 4);
+        if (void* ptr = Memory::GetPointer(infoPtr, 24)) {
+            std::memset(ptr, 0, 24);
+            Memory::Write32(infoPtr, 4);
+        }
     }
     return CompleteWpadRequest(chan, callback, kStatusOk);
 }
@@ -242,9 +247,11 @@ extern "C" int32_t WPADControlLed_HLE(uint32_t chan, uint32_t ledMask, uint32_t 
         return CompleteWpadRequest(chan, callback, WpadContract::kErrorBadChannel);
     }
     (void)ledMask;
-    return CompleteWpadRequest(chan, callback,
-                               KPAD_IsKeyboardChannelConnected(chan) ? kStatusOk :
-                                                                      WpadContract::kErrorNoController);
+    return CompleteWpadRequest(
+        chan, callback,
+        (WiiRemoteInput::IsRemoteChannel(chan) || KPAD_IsKeyboardChannelConnected(chan))
+            ? kStatusOk
+            : WpadContract::kErrorNoController);
 }
 PPC_NATIVE_OVERRIDE(801C0FF8, WPADControlLed_HLE, int32_t,
          (uint32_t chan, uint32_t ledMask, uint32_t callback), (chan, ledMask, callback));

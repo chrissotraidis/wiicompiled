@@ -318,9 +318,13 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
     info.usedIndStages.set(stage.indTexStage);
     const auto& indStage = config.indStages[stage.indTexStage];
-    info.sampledTextures.set(indStage.texMapId);
-    info.sampledTexCoords.set(indStage.texCoordId);
-    info.sampledIndTextures.set(indStage.texMapId);
+    if (indStage.texMapId < MaxTextures) {
+      info.sampledTextures.set(indStage.texMapId);
+      info.sampledIndTextures.set(indStage.texMapId);
+    }
+    if (indStage.texCoordId < MaxTexCoord) {
+      info.sampledTexCoords.set(indStage.texCoordId);
+    }
     // Track which indirect matrix is used
     if (stage.indTexMtxId >= GX_ITM_0 && stage.indTexMtxId <= GX_ITM_2) {
       info.usedIndTexMtxs.set(stage.indTexMtxId - GX_ITM_0);
@@ -331,10 +335,14 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
-	if (config.zTextureOp != GX_ZT_DISABLE) {
+	if (config.zTextureOp != GX_ZT_DISABLE && config.tevStageCount > 0) {
 		const auto& stage = config.tevStages[config.tevStageCount - 1];
-		info.sampledTexCoords.set(stage.texCoordId);
-		info.sampledTextures.set(stage.texMapId);
+		if (stage.texCoordId < MaxTexCoord) {
+			info.sampledTexCoords.set(stage.texCoordId);
+		}
+		if (stage.texMapId < MaxTextures) {
+			info.sampledTextures.set(stage.texMapId);
+		}
 		info.usesZTexture = true;
 	}
 
@@ -388,9 +396,11 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
       continue;
     }
     const auto& tcg = config.tcgs[i];
-    if (tcg.postMtx != GX_PTIDENTITY) {
-      u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
-      info.usesPTTexMtx.set(postMtxIdx);
+    if (tcg.postMtx >= GX_PTTEXMTX0 && tcg.postMtx != GX_PTIDENTITY) {
+      const u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
+      if (postMtxIdx < MaxPTTexMtx) {
+        info.usesPTTexMtx.set(postMtxIdx);
+      }
     }
   }
   if (info.usesPTTexMtx.any()) {
@@ -463,9 +473,13 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   if (info.lightingEnabled) {
     // Lights
     static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);
-    for (const auto& light : g_gxState.lights) {
-      buf.append(prepare_shader_light(light));
+    if (g_gxState.preparedLightsDirty) {
+      for (size_t i = 0; i < g_gxState.preparedLights.size(); ++i) {
+        g_gxState.preparedLights[i] = prepare_shader_light(g_gxState.lights[i]);
+      }
+      g_gxState.preparedLightsDirty = false;
     }
+    buf.append(g_gxState.preparedLights);
     // Light state for all channels
     for (int i = 0; i < 4; ++i) {
       buf.append<u32>(g_gxState.colorChannelState[i].lightMask.to_ulong());

@@ -137,7 +137,7 @@ static StagingMapState s_mappingState;
 static wgpu::Limits g_cachedLimits;
 // Advanced once per logical frame in the seal prologue, under the renderer GPU mutex and with the
 // producer blocked, so every later reader sees a value that no longer moves.
-static uint32_t g_frameIndex = UINT32_MAX;
+static std::atomic<uint32_t> g_frameIndex{UINT32_MAX};
 wgpu::BindGroupLayout g_staticBindGroupLayout;
 wgpu::BindGroup g_staticBindGroup;
 wgpu::BindGroupLayout g_uniformBindGroupLayout;
@@ -484,7 +484,11 @@ gx::DrawData* get_last_draw_command() {
   if (g_currentRenderPass >= g_renderPasses.size()) {
     return nullptr;
   }
-  auto& last = g_renderPasses[g_currentRenderPass].commands.back();
+  auto& commands = g_renderPasses[g_currentRenderPass].commands;
+  if (commands.empty()) {
+    return nullptr;
+  }
+  auto& last = commands.back();
   if (last.type != CommandType::Draw || last.data.draw.type != ShaderType::GX) {
     return nullptr;
   }
@@ -547,7 +551,7 @@ void push_draw_command(clear::DrawData data) {
 
 template <>
 PipelineRef pipeline_ref(const clear::PipelineConfig& config) {
-  return find_pipeline(ShaderType::Clear, config, [=] { return create_pipeline(config); });
+  return find_pipeline(ShaderType::Clear, config, +[](const clear::PipelineConfig& c) { return create_pipeline(c); });
 }
 
 void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
@@ -864,7 +868,7 @@ void push_draw_command(gx::DrawData data) {
 
 template <>
 PipelineRef pipeline_ref(const gx::PipelineConfig& config) {
-  return find_pipeline(ShaderType::GX, config, [=] { return create_pipeline(config); });
+  return find_pipeline(ShaderType::GX, config, +[](const gx::PipelineConfig& c) { return create_pipeline(c); });
 }
 
 void initialize() {
@@ -1067,7 +1071,8 @@ static bool begin_frame_impl(bool clearEfb, bool capacityResume = false) {
         // and any one-shot bakes recorded into it. Rate-limited.
         static uint32_t s_beginFrameMapFailCount = 0;
         if (s_beginFrameMapFailCount < 64 || (s_beginFrameMapFailCount & 255) == 0) {
-          Log.warn("begin_frame aborted: staging buffer unmapped (frame={} occurrences={})", g_frameIndex,
+          Log.warn("begin_frame aborted: staging buffer unmapped (frame={} occurrences={})",
+                   g_frameIndex.load(std::memory_order_relaxed),
                    s_beginFrameMapFailCount + 1);
         }
         ++s_beginFrameMapFailCount;
@@ -1291,18 +1296,19 @@ void split_staging_batch() {
   g_stagingSplitCount.fetch_add(1, std::memory_order_relaxed);
 }
 
-uint32_t current_frame() noexcept { return g_frameIndex; }
+uint32_t current_frame() noexcept { return g_frameIndex.load(std::memory_order_relaxed); }
 
 // The only place that erases from g_cachedBindGroups, whose handles the frame being encoded still
 // holds, so it runs in the seal prologue with the renderer mutex held and the producer excluded.
 void expire_bind_group_cache() noexcept {
-  if (g_cachedBindGroups.empty() || g_frameIndex == UINT32_MAX || g_frameIndex % BindGroupCacheSweepPeriod != 0) {
+  const uint32_t frame = g_frameIndex.load(std::memory_order_relaxed);
+  if (g_cachedBindGroups.empty() || frame == UINT32_MAX || frame % BindGroupCacheSweepPeriod != 0) {
     return;
   }
 
   ZoneScoped;
   for (auto it = g_cachedBindGroups.begin(); it != g_cachedBindGroups.end();) {
-    if (g_frameIndex - it->second.lastUsedFrame > BindGroupCacheRetainFrames) {
+    if (frame - it->second.lastUsedFrame > BindGroupCacheRetainFrames) {
       g_cachedBindGroups.erase(it++);
     } else {
       ++it;
@@ -1602,6 +1608,8 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
       } break;
       case ShaderType::Clear:
         clear::render(draw.clear, pass, renderPasses[idx].targetSize, encodeState.currentPipeline);
+        encodeState.boundUniformOffset = UINT32_MAX;
+        encodeState.boundDstAlpha = UINT32_MAX;
         break;
       }
     } break;
@@ -1626,9 +1634,16 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
 #endif
 }
 
+WGPURenderPipeline try_pipeline_raw_fast(PipelineRef ref) noexcept;
+
 bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass, PipelineRef& currentPipeline,
                    bool requireReady) {
   if (ref == currentPipeline) {
+    return true;
+  }
+  if (WGPURenderPipeline raw = try_pipeline_raw_fast(ref); raw != nullptr) {
+    wgpuRenderPassEncoderSetPipeline(pass.Get(), raw);
+    currentPipeline = ref;
     return true;
   }
   wgpu::RenderPipeline pipeline;

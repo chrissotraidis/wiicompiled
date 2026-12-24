@@ -1368,10 +1368,13 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config) noexcept {
     if (config.dualTexEnabled && tcg.normalize) {
       vtxXfrAttrs += fmt::format("\n    tc{0}_tmp = normalize(tc{0}_tmp);", i);
     }
-    if (!config.dualTexEnabled || tcg.postMtx == GX_PTIDENTITY) {
+    const bool validPostMtx = config.dualTexEnabled && tcg.postMtx >= GX_PTTEXMTX0 &&
+                              tcg.postMtx != GX_PTIDENTITY &&
+                              ((tcg.postMtx - GX_PTTEXMTX0) / 3) < MaxPTTexMtx;
+    if (!validPostMtx) {
       vtxXfrAttrs += fmt::format("\n    var tc{0}_proj = tc{0}_tmp;", i);
     } else {
-      u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
+      const u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
       vtxXfrAttrs +=
           fmt::format("\n    var tc{0}_proj = vec4f(tc{0}_tmp.xyz, 1.0) * ubuf.postmtx[{1}];", i, postMtxIdx);
     }

@@ -68,9 +68,9 @@ GXPixelFmt decode_pixel_fmt(u32 peCtrl, u32 cmode1) noexcept {
 
 // genMode (0x00)
 void bp_gen_mode(u8, u32 value) noexcept {
-  g_gxState.numTexGens = reg_get(value, 4, 0);
-  g_gxState.numChans = reg_get(value, 3, 4);
-  g_gxState.numTevStages = reg_get(value, 4, 10) + 1;
+  g_gxState.numTexGens = std::min<u8>(static_cast<u8>(reg_get(value, 4, 0)), MaxTexCoord);
+  g_gxState.numChans = std::min<u8>(static_cast<u8>(reg_get(value, 3, 4)), MaxColorChannels);
+  g_gxState.numTevStages = std::min<u8>(static_cast<u8>(reg_get(value, 4, 10) + 1), MaxTevStages);
   u32 hwCull = reg_get(value, 2, 14);
   // BP encodes front/back opposite the GX representation
   switch (hwCull) {
@@ -84,7 +84,7 @@ void bp_gen_mode(u8, u32 value) noexcept {
     g_gxState.cullMode = static_cast<GXCullMode>(hwCull);
     break;
   }
-  g_gxState.numIndStages = reg_get(value, 3, 16);
+  g_gxState.numIndStages = std::min<u8>(static_cast<u8>(reg_get(value, 3, 16)), MaxIndStages);
   g_gxState.xfRegValid.reset(0x09);
   g_gxState.xfRegValid.reset(0x3F);
 }
@@ -301,6 +301,7 @@ void bp_tlut_load(u8, u32 value) noexcept {
     slot.loadTlut0 = g_gxState.bpRegCache[0x64];
     slot.numEntries = static_cast<u16>(reg_get(value, 10, 10) + 1);
   }
+  texture::invalidate_bindings();
 }
 
 // TEV color combiner stages (0xC0, 0xC2, ... 0xDE)
@@ -809,11 +810,14 @@ void xf_chan_ctrl(u8 reg, u32 value) noexcept {
 
 // Matrix index A (0x18)
 void xf_mtx_index_a(u8, u32 value) noexcept {
-  g_gxState.currentPnMtx = reg_get(value, 6, 0) / 3;
+  g_gxState.currentPnMtx = std::min<u32>(reg_get(value, 6, 0) / 3, MaxPnMtx - 1);
   g_gxState.cpRegValid.reset(0x30); // CP 0x30 also writes currentPnMtx
   for (u32 i = 0; i < 4; i++) {
-    auto texMtx = static_cast<GXTexMtx>(reg_get(value, 6, 6 + i * 6));
-    assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
+    const u32 rawMtx = reg_get(value, 6, 6 + i * 6);
+    if (rawMtx > static_cast<u32>(GXTexMtx::GX_IDENTITY)) {
+      continue;
+    }
+    const auto texMtx = static_cast<GXTexMtx>(rawMtx);
     if (g_gxState.tcgs[i].mtx != texMtx) {
       g_gxState.tcgs[i].mtx = texMtx;
       g_gxState.dirty |= DirtyPipeline;
@@ -824,7 +828,15 @@ void xf_mtx_index_a(u8, u32 value) noexcept {
 // Matrix index B (0x19)
 void xf_mtx_index_b(u8, u32 value) noexcept {
   for (u32 i = 0; i < 4 && (i + 4) < MaxTexCoord; i++) {
-    g_gxState.tcgs[i + 4].mtx = static_cast<GXTexMtx>(reg_get(value, 6, i * 6));
+    const u32 rawMtx = reg_get(value, 6, i * 6);
+    if (rawMtx > static_cast<u32>(GXTexMtx::GX_IDENTITY)) {
+      continue;
+    }
+    const auto texMtx = static_cast<GXTexMtx>(rawMtx);
+    if (g_gxState.tcgs[i + 4].mtx != texMtx) {
+      g_gxState.tcgs[i + 4].mtx = texMtx;
+      g_gxState.dirty |= DirtyPipeline;
+    }
   }
   g_gxState.cpRegValid.reset(0x40);
 }
@@ -834,7 +846,7 @@ void xf_dual_tex(u8, u32 value) noexcept { g_gxState.dualTex = (value & 1) != 0;
 
 // numTexGens (0x3F)
 void xf_num_texgens(u8, u32 value) noexcept {
-  g_gxState.numTexGens = value;
+  g_gxState.numTexGens = std::min<u8>(static_cast<u8>(std::min<u32>(value, MaxTexCoord)), MaxTexCoord);
   g_gxState.bpRegValid.reset(0x00);
 }
 
@@ -1184,6 +1196,7 @@ bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
       }
     }
     if (changed) {
+      g_gxState.preparedLightsDirty = true;
       g_gxState.dirty |= DirtyUniform;
     }
     return true;

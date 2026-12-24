@@ -113,7 +113,9 @@ PPC_NATIVE_OVERRIDE_VOID(80173430, GX__SetScissor_80173430, (uint32_t l, uint32_
 // ============================================================================
 
 extern "C" void GX__SetProjection_8017301c(uint32_t ma, uint32_t pt) {
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma, 64); float m[16];
+    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma, 64);
+    if (!raw) return;
+    float m[16];
     SwapBeF32ArrayToHost(raw, m, 16);
     GXSetProjection(m, (GXProjectionType)pt);
     UpdateProjectionVectorFromMatrix(m, (GXProjectionType)pt);
@@ -121,7 +123,9 @@ extern "C" void GX__SetProjection_8017301c(uint32_t ma, uint32_t pt) {
 PPC_NATIVE_OVERRIDE_VOID(8017301c, GX__SetProjection_8017301c, (uint32_t ma, uint32_t pt), (ma, pt));
 
 extern "C" void GX__SetProjectionv_80173080(uint32_t pa) {
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(pa, 28); float v[7];
+    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(pa, 28);
+    if (!raw) return;
+    float v[7];
     SwapBeF32ArrayToHost(raw, v, 7);
     GXProjectionType pt=(v[0]!=0.f)?GX_ORTHOGRAPHIC:GX_PERSPECTIVE;
     float m[16]={0.f}; m[0]=v[1]; m[5]=v[3]; m[10]=v[5]; m[11]=v[6];
@@ -133,6 +137,7 @@ PPC_NATIVE_OVERRIDE_VOID(80173080, GX__SetProjectionv_80173080, (uint32_t pa), (
 
 extern "C" void GX__GetProjectionv_801730cc(uint32_t pa) {
     uint8_t* out = static_cast<uint8_t*>(GuestToHostPtr(pa, 28));
+    if (!out) return;
     for (int i = 0; i < 7; ++i) {
         BigEndian::WriteFloat32(out + i * sizeof(float), g_projectionVector[i]);
     }
@@ -144,7 +149,9 @@ PPC_NATIVE_OVERRIDE_VOID(801730cc, GX__GetProjectionv_801730cc, (uint32_t pa), (
 // ============================================================================
 
 extern "C" void GX__LoadPosMtxImm_8017310c(uint32_t ma, uint32_t id) {
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma); float m[12];
+    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma, 48);
+    if (!raw) return;
+    float m[12];
     SwapBeF32ArrayToHost(raw, m, 12);
     GXLoadPosMtxImm((float(*)[4])m, id);
 }
@@ -159,7 +166,9 @@ extern "C" void GX__LoadPosMtxIndx_8017315c(uint32_t mi, uint32_t id) {
 PPC_NATIVE_OVERRIDE_VOID(8017315c, GX__LoadPosMtxIndx_8017315c, (uint32_t mi, uint32_t id), (mi, id));
 
 extern "C" void GX__LoadNrmMtxImm_80173188(uint32_t ma, uint32_t id) {
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma, 48); float m[12];
+    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma, 48);
+    if (!raw) return;
+    float m[12];
     SwapBeF32ArrayToHost(raw, m, 12); GXLoadNrmMtxImm((float(*)[4])m, id);
 }
 PPC_NATIVE_OVERRIDE_VOID(80173188, GX__LoadNrmMtxImm_80173188, (uint32_t ma, uint32_t id), (ma, id));
@@ -184,7 +193,9 @@ PPC_NATIVE_OVERRIDE_VOID(801731e0, GX__LoadNrmMtxIndx3x3_801731e0, (uint32_t mi,
 
 extern "C" void GX__LoadTexMtxImm_80173234(uint32_t ma, uint32_t id, uint32_t t) {
     size_t c=(t==(uint32_t)GX_MTX3x4)?12:8;
-    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma,c*4); float l[12]={};
+    const uint32_t* raw=(const uint32_t*)GuestToHostPtr(ma,c*4);
+    if (!raw) return;
+    float l[12]={};
     SwapBeF32ArrayToHost(raw,l,c); GXLoadTexMtxImm(l, id, (GXTexMtxType)t);
 }
 PPC_NATIVE_OVERRIDE_VOID(80173234, GX__LoadTexMtxImm_80173234, (uint32_t ma, uint32_t id, uint32_t t), (ma, id, t));

@@ -501,6 +501,9 @@ u32 resolved_format_for_handle(const gfx::TextureHandle& handle) {
   return GX_TF_RGBA8_PC;
 }
 
+std::array<uint64_t, MaxTextures> s_slotTouchedFrame{};
+std::array<u32, MaxTextures> s_slotTouchedTexId{};
+
 void touch_bound_texture(const GXTexObj_& obj) {
   if (auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
     it->second.lastUsedFrame = s_frameCount;
@@ -511,10 +514,14 @@ void touch_bound_texture(const GXTexObj_& obj) {
     }
   }
 
+  auto copyIt = g_gxState.copyTextures.find(obj.data);
+  if (copyIt != g_gxState.copyTextures.end()) {
+    copyIt->second.lastUsedFrame = s_frameCount;
+  }
+
   if (!is_palette_format(obj.format()) || obj.tlut >= g_gxState.loadedTluts.size()) {
     return;
   }
-  const auto copyIt = g_gxState.copyTextures.find(obj.data);
   if (copyIt == g_gxState.copyTextures.end()) {
     return;
   }
@@ -559,6 +566,24 @@ void sweep_object_caches() {
       ++cacheIt;
     }
   }
+
+  for (auto it = g_gxState.copyTextures.begin(); it != g_gxState.copyTextures.end();) {
+    if (expired(it->second.lastUsedFrame)) {
+      bool stillBound = false;
+      for (const auto& tex : g_gxState.textures) {
+        if (tex && tex.ref == it->second.handle) {
+          stillBound = true;
+          break;
+        }
+      }
+      if (!stillBound) {
+        s_copyCache.unpin(it->second.key);
+        g_gxState.copyTextures.erase(it++);
+        continue;
+      }
+    }
+    ++it;
+  }
 }
 
 bool use_replacement(std::optional<gfx::texture_replacement::ReplacementResult> replacement, gfx::TextureHandle& handle,
@@ -601,6 +626,7 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
     ++copy->consecutiveFrames;
   }
   copy->producedFrame = s_frameCount;
+  copy->lastUsedFrame = s_frameCount;
   ++copy->revision;
   current = *copy;
   update_cache_stats();
@@ -842,7 +868,9 @@ void end_frame() noexcept {
   s_stats.publishBytes = streamingStats.publishBytes;
   ++s_frameCount;
   apply_pending_invalidations();
-  sweep_object_caches();
+  if ((s_frameCount & 15u) == 0u) {
+    sweep_object_caches();
+  }
   s_copyCache.end_frame();
   s_contentCache.end_frame();
   update_cache_stats();
@@ -857,6 +885,8 @@ void shutdown() noexcept {
   s_contentCache.clear();
   s_sourceKeyCache.clear();
   s_contentCache.set_budget(ContentCacheBudgetBytes);
+  s_slotTouchedFrame.fill(0);
+  s_slotTouchedTexId.fill(0);
   s_frameCount = 0;
   s_bindGeneration = 1;
   s_pendingInvalidations.store(0, std::memory_order_release);
@@ -940,14 +970,25 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
 		}
     auto& textureBind = g_gxState.textures[i];
     if (textureBind.generation == s_bindGeneration && obj.texObjId != 0 &&
-        obj.texObjId == textureBind.texObj.texObjId && obj.texDataVersion == textureBind.texObj.texDataVersion) {
-      touch_bound_texture(obj);
+        obj.texObjId == textureBind.texObj.texObjId && obj.texDataVersion == textureBind.texObj.texDataVersion &&
+        (!is_palette_format(obj.format()) || obj.tlut == textureBind.texObj.tlut)) {
+      textureBind.texObj.mode0 = obj.mode0;
+      textureBind.texObj.mode1 = obj.mode1;
+      textureBind.texObj.flags = obj.flags;
+      if (s_slotTouchedFrame[i] != s_frameCount || s_slotTouchedTexId[i] != obj.texObjId) {
+        touch_bound_texture(obj);
+        s_slotTouchedFrame[i] = s_frameCount;
+        s_slotTouchedTexId[i] = obj.texObjId;
+      }
       continue;
     }
 
     gfx::TextureHandle handle;
-    const auto copyIt = g_gxState.copyTextures.find(obj.data);
-    const GXState::CopyTextureRef* copyRef = copyIt != g_gxState.copyTextures.end() ? &copyIt->second : nullptr;
+    auto copyIt = g_gxState.copyTextures.find(obj.data);
+    GXState::CopyTextureRef* copyRef = copyIt != g_gxState.copyTextures.end() ? &copyIt->second : nullptr;
+    if (copyRef != nullptr) {
+      copyRef->lastUsedFrame = s_frameCount;
+    }
     if (is_palette_format(obj.format())) {
       const auto tlutIdx = static_cast<size_t>(obj.tlut);
       if (tlutIdx < g_gxState.loadedTluts.size()) {

@@ -91,6 +91,8 @@ extern "C" __attribute__((visibility("default"))) void RuntimeGuestPreemptionPoi
     }
     const CpuContext interrupted = *ctx;
     ctx->gpr[3] = 0;
+    const int32_t irqState = OS__DisableInterrupts_801a65ac();
     SelectThread_801a9c08(ctx);
+    OS__RestoreInterrupts_801a65d4(irqState);
     *ctx = interrupted;
 }

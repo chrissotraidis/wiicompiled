@@ -306,10 +306,26 @@ static DeferredDnsCompletion ResolveDeferredDns(DeferredDnsWork work) {
     return completion;
 }
 
+static std::atomic<uint32_t> g_activeDnsWorkers{0};
+constexpr uint32_t kMaxConcurrentDnsWorkers = 16;
+
 static bool LaunchDeferredDns(DeferredDnsWork work) {
+    uint32_t active = g_activeDnsWorkers.load(std::memory_order_relaxed);
+    while (true) {
+        if (active >= kMaxConcurrentDnsWorkers) {
+            NetFail("deferred DNS worker cap reached (%u active)", active);
+            return false;
+        }
+        if (g_activeDnsWorkers.compare_exchange_weak(active, active + 1, std::memory_order_acq_rel)) {
+            break;
+        }
+    }
     std::unique_ptr<std::thread> worker;
     try {
         worker = std::make_unique<std::thread>([work = std::move(work)]() mutable {
+            struct ActiveWorkerGuard {
+                ~ActiveWorkerGuard() { g_activeDnsWorkers.fetch_sub(1, std::memory_order_acq_rel); }
+            } activeGuard;
             NetworkDeferredContract::RunWorker(
                 std::move(work),
                 [](const DeferredDnsWork& copiedWork) {
@@ -336,6 +352,7 @@ static bool LaunchDeferredDns(DeferredDnsWork work) {
                 });
         });
     } catch (const std::exception&) {
+        g_activeDnsWorkers.fetch_sub(1, std::memory_order_acq_rel);
         return false;
     }
 
@@ -503,7 +520,7 @@ static DeferredDnsPreparation PrepareDeferredGetAddrInfo(
         return DeferredDnsPreparation::NotApplicable();
     }
     const uint64_t vectorCount = static_cast<uint64_t>(numIn) + numOut;
-    if (vectorCount == 0 || vectorCount > UINT32_MAX || !vectorPtr ||
+    if (vectorCount == 0 || vectorCount > kMaxIoVectors || !vectorPtr ||
         !Memory::Contains(vectorPtr, static_cast<size_t>(vectorCount) * 8u)) {
         return DeferredDnsPreparation::Error(-SO_EINVAL);
     }
@@ -1034,19 +1051,30 @@ static bool DeferredNetworkWaiterIsValid(const DeferredNetworkRoute& route) {
         return false;
     }
 
+    constexpr uint16_t kThreadStateRunning = 2;
     constexpr uint16_t kThreadStateWaiting = 4;
     constexpr uint32_t kThreadStateOffset = 0x2C8u;
     constexpr uint32_t kThreadQueueOffset = 0x2DCu;
     constexpr uint32_t kThreadNextOffset = 0x2E0u;
     constexpr uint32_t kThreadPrevOffset = 0x2E4u;
     try {
-        return Memory::Read16(route.expectedThread + kThreadStateOffset) == kThreadStateWaiting &&
-               Memory::Read32(route.expectedThread + kThreadQueueOffset) == route.waitQueue &&
-               Memory::Read32(route.waitQueue) == route.expectedThread &&
-               Memory::Read32(route.waitQueue + 4u) == route.expectedThread &&
-               Memory::Read64(route.waitQueue + 8u) == route.token &&
-               Memory::Read32(route.expectedThread + kThreadNextOffset) == 0 &&
-               Memory::Read32(route.expectedThread + kThreadPrevOffset) == 0;
+        if (Memory::Read64(route.waitQueue + 8u) != route.token) {
+            return false;
+        }
+        const uint16_t state = Memory::Read16(route.expectedThread + kThreadStateOffset);
+        const uint32_t queue = Memory::Read32(route.expectedThread + kThreadQueueOffset);
+        const uint32_t head = Memory::Read32(route.waitQueue);
+        const uint32_t tail = Memory::Read32(route.waitQueue + 4u);
+        const bool parked =
+            state == kThreadStateWaiting && queue == route.waitQueue &&
+            head == route.expectedThread && tail == route.expectedThread &&
+            Memory::Read32(route.expectedThread + kThreadNextOffset) == 0 &&
+            Memory::Read32(route.expectedThread + kThreadPrevOffset) == 0;
+        const bool inlinePump =
+            state == kThreadStateRunning && queue == 0 && head == 0 && tail == 0 &&
+            Memory::Contains(0x800000e4u, 4u) &&
+            Memory::Read32(0x800000e4u) == route.expectedThread;
+        return parked || inlinePump;
     } catch (const Memory::AccessViolation&) {
         return false;
     }
@@ -1057,6 +1085,17 @@ static void DeliverDeferredNetworkResult(CpuContext* cpu, DeferredNetworkStore& 
     if (route.kind == DeferredNetworkCompletionKind::SyncWaitQueue) {
         {
             std::lock_guard<std::mutex> lock(store.resultMutex);
+            if (store.syncResults.size() >= 256u) {
+                auto oldest = store.syncResults.begin();
+                for (auto it = oldest; it != store.syncResults.end(); ++it) {
+                    if (it->first < oldest->first) {
+                        oldest = it;
+                    }
+                }
+                if (oldest != store.syncResults.end()) {
+                    store.syncResults.erase(oldest);
+                }
+            }
             const auto [it, inserted] = store.syncResults.emplace(route.token, result);
             if (!inserted) {
                 RT_LOGF(RT_TAG_NET,
@@ -1081,8 +1120,23 @@ static void DeliverDeferredNetworkResult(CpuContext* cpu, DeferredNetworkStore& 
 
 static std::optional<int32_t> ProbeDeferredPoll(
     DeferredPollWork& work, NetworkPollContract::Timeout::TimePoint now) {
-    const int nativeResult = NetworkPollContract::ProbeNow(
-        work.descriptors, NetworkHle::CopiedPollSocketIsStillValid);
+    std::vector<NetworkPollContract::CopiedDescriptor> active;
+    std::vector<size_t> activeMap;
+    active.reserve(work.descriptors.size());
+    activeMap.reserve(work.descriptors.size());
+    for (size_t i = 0; i < work.descriptors.size(); ++i) {
+        work.descriptors[i].revents = 0;
+        if (static_cast<int32_t>(work.descriptors[i].wiiFd) >= 0) {
+            active.push_back(work.descriptors[i]);
+            activeMap.push_back(i);
+        }
+    }
+    const int nativeResult = active.empty()
+        ? 0
+        : NetworkPollContract::ProbeNow(active, NetworkHle::CopiedPollSocketIsStillValid);
+    for (size_t i = 0; i < active.size(); ++i) {
+        work.descriptors[activeMap[i]].revents = active[i].revents;
+    }
     const int32_t result = nativeResult < 0 ? SocketResult(nativeResult, false) : nativeResult;
     if (work.timeout.ShouldRemainPending(nativeResult, now)) {
         return std::nullopt;

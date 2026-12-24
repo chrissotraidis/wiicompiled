@@ -25,13 +25,18 @@ extern "C" void KartPadSchedOnMainSleep(int64_t requestedNanos, int64_t wallNano
 namespace OsHleInternal {
 std::mutex gSleepTimerMutex;
 std::vector<SleepTimerEntry> gSleepTimers;
+static std::atomic<bool> gHasSleepTimers{false};
 
 void CancelSleepTimer(uint32_t threadPtr)
 {
+    if (!gHasSleepTimers.load(std::memory_order_acquire)) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(gSleepTimerMutex);
     std::erase_if(gSleepTimers, [threadPtr](const SleepTimerEntry& entry) {
         return entry.threadPtr == threadPtr;
     });
+    gHasSleepTimers.store(!gSleepTimers.empty(), std::memory_order_release);
 }
 
 bool SleepTimerIsPending(uint32_t threadPtr)
@@ -50,17 +55,23 @@ bool SleepTimerIsPending(uint32_t threadPtr)
 // outside this set is ever force-started.
 std::mutex gOutstandingParkMutex;
 std::unordered_set<uint32_t> gOutstandingParks;
+static std::atomic<bool> gHasOutstandingParks{false};
 
 void MarkParkOutstanding(uint32_t threadPtr)
 {
     std::lock_guard<std::mutex> lock(gOutstandingParkMutex);
     gOutstandingParks.insert(threadPtr);
+    gHasOutstandingParks.store(true, std::memory_order_release);
 }
 
 void ClearOutstandingPark(uint32_t threadPtr)
 {
+    if (!gHasOutstandingParks.load(std::memory_order_acquire)) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(gOutstandingParkMutex);
     gOutstandingParks.erase(threadPtr);
+    gHasOutstandingParks.store(!gOutstandingParks.empty(), std::memory_order_release);
 }
 
 void ScheduleSleepTimer(uint32_t threadPtr, uint64_t ticks)
@@ -75,6 +86,7 @@ void ScheduleSleepTimer(uint32_t threadPtr, uint64_t ticks)
         return entry.threadPtr == threadPtr;
     });
     gSleepTimers.push_back({threadPtr, deadline});
+    gHasSleepTimers.store(true, std::memory_order_release);
 }
 
 } // namespace OsHleInternal
@@ -83,6 +95,9 @@ void ScheduleSleepTimer(uint32_t threadPtr, uint64_t ticks)
 // thread is parked in OSSleepTicks.
 bool OS_HLE_NextSleepTimerDeadline(std::chrono::steady_clock::time_point* deadline)
 {
+    if (!OsHleInternal::gHasSleepTimers.load(std::memory_order_acquire)) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(OsHleInternal::gSleepTimerMutex);
     bool found = false;
     for (const OsHleInternal::SleepTimerEntry& entry : OsHleInternal::gSleepTimers) {
@@ -107,11 +122,15 @@ bool ProcessSleepTimers(CpuContext* cpu)
     // 100ms late, followed by a "sleep-timer stale" drop when this fiber finally resumes.
     // Leaving unprocessed timers in the table keeps them visible to every other pump (idle
     // loop, other threads' SelectThread) while this one is switched away.
+    if (!gHasSleepTimers.load(std::memory_order_acquire) &&
+        !gHasOutstandingParks.load(std::memory_order_acquire)) {
+        return false;
+    }
     bool processedAny = false;
     constexpr size_t kMaxTimersPerCall = 64;
     size_t processedCount = 0;
     const auto now = Clock::now();
-    while (processedCount < kMaxTimersPerCall) {
+    while (processedCount < kMaxTimersPerCall && gHasSleepTimers.load(std::memory_order_acquire)) {
         SleepTimerEntry timer{0, {}};
         bool found = false;
         {
@@ -124,6 +143,7 @@ bool ProcessSleepTimers(CpuContext* cpu)
                     break;
                 }
             }
+            gHasSleepTimers.store(!gSleepTimers.empty(), std::memory_order_release);
         }
         if (!found) {
             break;
@@ -155,6 +175,7 @@ bool ProcessSleepTimers(CpuContext* cpu)
             }
             if (!present) {
                 gSleepTimers.push_back({threadPtr, now + std::chrono::milliseconds(2)});
+                gHasSleepTimers.store(true, std::memory_order_release);
             }
             continue;
         }
@@ -321,7 +342,6 @@ extern "C" void OS__SleepTicks_HLE_801aaca8(CpuContext* ctx)
         // consumed before we suspend. Either way we're still executing with a positive suspension
         // count, so revert it fully instead of leaving an inflated counter or a stale timer that
         // could half-wake a future sleep.
-        const bool timerStillPending = SleepTimerIsPending(currentThread);
         const int32_t suspendCount =
             static_cast<int32_t>(::Memory::Read32(currentThread + kThreadSuspendOffset));
         if (suspendCount > 0) {

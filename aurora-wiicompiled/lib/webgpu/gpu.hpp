@@ -6,6 +6,7 @@
 #include "wgpu.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 
 struct SDL_Window;
@@ -45,6 +46,7 @@ struct Viewport {
 extern wgpu::Device g_device;
 extern wgpu::Queue g_queue;
 extern wgpu::Surface g_surface;
+extern std::atomic_bool g_surfaceActive;
 extern wgpu::BackendType g_backendType;
 extern GraphicsConfig g_graphicsConfig;
 extern TextureWithSampler g_frameBuffer;
@@ -64,6 +66,7 @@ extern bool g_textureComponentSwizzleSupported;
 extern bool g_dualSourceBlendingSupported;
 
 bool initialize(AuroraBackend backend, bool allowCpu);
+void serialize_pipeline_caches() noexcept;
 void shutdown();
 void release_surface() noexcept;
 bool refresh_surface(bool recreate = true);

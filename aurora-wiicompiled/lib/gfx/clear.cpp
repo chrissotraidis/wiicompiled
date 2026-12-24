@@ -144,6 +144,7 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass, const wgp
   }
 
   pass.SetBlendConstant(&data.color);
+  invalidate_pass_draw_state();
   pass.SetViewport(0.f, 0.f, static_cast<float>(targetSize.width), static_cast<float>(targetSize.height), data.depth,
                    data.depth);
   pass.SetScissorRect(data.rect.x, data.rect.y, data.rect.width, data.rect.height);

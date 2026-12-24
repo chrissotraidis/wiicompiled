@@ -489,6 +489,7 @@ void cache_prune() {
 }
 
 void cache_shutdown() {
+  std::lock_guard lock(cache_mutex);
 #if defined(AURORA_CACHE_USE_ZSTD)
   compress_buffer.clear();
 #endif

@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <string_view>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -36,14 +38,162 @@ struct RiivoState {
 std::once_flag g_riivoOnce;
 RiivoState g_riivoState;
 
+bool RiivoXmlWithinDepthBudget(std::string_view xml, size_t maxDepth = 64) {
+    size_t depth = 0;
+    size_t i = 0;
+    const size_t n = xml.size();
+    while (i < n) {
+        const size_t lt = xml.find('<', i);
+        if (lt == std::string_view::npos) {
+            break;
+        }
+        i = lt + 1;
+        if (i >= n) {
+            return false;
+        }
+        if (xml.compare(i, 3, "!--") == 0) {
+            const size_t end = xml.find("-->", i + 3);
+            if (end == std::string_view::npos) return false;
+            i = end + 3;
+            continue;
+        }
+        if (xml.compare(i, 8, "![CDATA[") == 0) {
+            const size_t end = xml.find("]]>", i + 8);
+            if (end == std::string_view::npos) return false;
+            i = end + 3;
+            continue;
+        }
+        if (xml[i] == '?' || xml[i] == '!') {
+            const size_t end = xml.find('>', i + 1);
+            if (end == std::string_view::npos) return false;
+            i = end + 1;
+            continue;
+        }
+        const bool closing = (xml[i] == '/');
+        if (closing) {
+            ++i;
+        }
+        char quote = '\0';
+        size_t gt = std::string_view::npos;
+        for (size_t j = i; j < n; ++j) {
+            const char c = xml[j];
+            if (quote != '\0') {
+                if (c == quote) quote = '\0';
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '>') {
+                gt = j;
+                break;
+            }
+        }
+        if (gt == std::string_view::npos) {
+            return false;
+        }
+        if (closing) {
+            if (depth > 0) --depth;
+        } else {
+            size_t tail = gt;
+            while (tail > i && (xml[tail - 1] == ' ' || xml[tail - 1] == '\t' ||
+                                xml[tail - 1] == '\r' || xml[tail - 1] == '\n')) {
+                --tail;
+            }
+            const bool selfClosing = (tail > i && xml[tail - 1] == '/');
+            if (!selfClosing) {
+                ++depth;
+                if (depth > maxDepth) {
+                    return false;
+                }
+            }
+        }
+        i = gt + 1;
+    }
+    return true;
+}
+
+bool RiivoPatchExpansionWithinBudget(const RiivolutionContract::Disc& disc) {
+    constexpr size_t kMaxActivePatchRefs = 2048;
+    constexpr size_t kMaxParamValueBytes = 4096;
+    constexpr size_t kMaxTotalExpandedBytes = 16u * 1024u * 1024u;
+    size_t activeRefs = 0;
+    size_t estimatedBytes = 0;
+
+    auto estimateField = [&](const std::string& field, size_t maxParamLen) -> bool {
+        size_t placeholders = 0;
+        size_t pos = 0;
+        while ((pos = field.find("{$", pos)) != std::string::npos) {
+            ++placeholders;
+            pos += 2;
+        }
+        const size_t growth = placeholders > 0 && maxParamLen > 0
+            ? (placeholders > kMaxTotalExpandedBytes / maxParamLen
+                   ? kMaxTotalExpandedBytes + 1
+                   : placeholders * maxParamLen)
+            : 0;
+        if (field.size() > kMaxTotalExpandedBytes - estimatedBytes ||
+            growth > kMaxTotalExpandedBytes - estimatedBytes - field.size()) {
+            return false;
+        }
+        estimatedBytes += field.size() + growth;
+        return true;
+    };
+
+    for (const auto& section : disc.sections) {
+        for (const auto& option : section.options) {
+            const uint32_t selected = option.selectedChoice;
+            if (selected == 0 || selected > option.choices.size()) continue;
+            const auto& choice = option.choices[selected - 1];
+            for (const auto& ref : choice.patchReferences) {
+                if (++activeRefs > kMaxActivePatchRefs) return false;
+                size_t maxParamLen = 6;
+                for (const auto& param : ref.params) {
+                    if (param.second.size() > kMaxParamValueBytes) return false;
+                    if (param.second.size() > maxParamLen) maxParamLen = param.second.size();
+                }
+                const auto patchIt = std::find_if(disc.patches.begin(), disc.patches.end(),
+                    [&](const auto& candidate) { return candidate.id == ref.id; });
+                if (patchIt == disc.patches.end()) continue;
+                if (!estimateField(patchIt->root, maxParamLen)) return false;
+                for (const auto& f : patchIt->filePatches) {
+                    if (!estimateField(f.disc, maxParamLen) || !estimateField(f.external, maxParamLen)) return false;
+                }
+                for (const auto& d : patchIt->folderPatches) {
+                    if (!estimateField(d.disc, maxParamLen) || !estimateField(d.external, maxParamLen)) return false;
+                }
+                for (const auto& s : patchIt->savegamePatches) {
+                    if (!estimateField(s.external, maxParamLen)) return false;
+                }
+                for (const auto& m : patchIt->memoryPatches) {
+                    if (!estimateField(m.valuefile, maxParamLen)) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 std::optional<std::string> RiivoReadFile(const fs::path& path) {
+    constexpr uintmax_t kMaxRiivoXmlBytes = 1024u * 1024u;
+    std::error_code ec;
+    const auto status = fs::symlink_status(path, ec);
+    if (ec || fs::is_symlink(status) || !fs::is_regular_file(status)) {
+        return std::nullopt;
+    }
+    const auto fileSize = fs::file_size(path, ec);
+    if (ec || fileSize > kMaxRiivoXmlBytes) {
+        return std::nullopt;
+    }
     std::ifstream stream(path, std::ios::binary);
     if (!stream.is_open()) {
         return std::nullopt;
     }
-    std::ostringstream buffer;
-    buffer << stream.rdbuf();
-    return buffer.str();
+    std::string content(static_cast<size_t>(fileSize), '\0');
+    if (fileSize > 0) {
+        stream.read(content.data(), static_cast<std::streamsize>(fileSize));
+        if (!stream) {
+            return std::nullopt;
+        }
+    }
+    return content;
 }
 
 // Six-character game ID ("RMCP01") from guest low memory, with the same RMCP
@@ -134,6 +284,13 @@ std::vector<RuntimeRiivolution::Overlay> RiivoDiscoverRoots() {
                      "command line or Config.toml");
     }
 
+    if (RuntimeProduct::IsRetroRewind()) {
+        if (const char* modsDir = std::getenv("KARTPAD_RETRO_REWIND_MODS_DIR");
+            modsDir != nullptr && modsDir[0] != '\0') {
+            RiivoAddRoot(overlays, PathFromUtf8(modsDir), "Retro Rewind mods folder");
+        }
+    }
+
     // The one canonical Retro Rewind installation setup recorded. Only the
     // Retro Rewind product applies it: overlaying the base product with the
     // pack's menu archives made "base game" boot as a half-Retro-Rewind build.
@@ -203,10 +360,72 @@ std::vector<RiivolutionContract::OptionSelection> RiivoManifestSelections() {
     return selections;
 }
 
+static bool RiivoPathWithinRoot(const fs::path& candidate, const fs::path& sdRoot) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(candidate, ec);
+    if (ec || fs::is_symlink(status)) {
+        return false;
+    }
+    const fs::path canonicalRoot = fs::weakly_canonical(sdRoot, ec);
+    if (ec) {
+        return false;
+    }
+    const fs::path canonicalCandidate = fs::weakly_canonical(candidate, ec);
+    if (ec) {
+        return false;
+    }
+    const std::string rootText = RiivoComparablePath(canonicalRoot);
+    const std::string candText = RiivoComparablePath(canonicalCandidate);
+    if (candText == rootText) {
+        return true;
+    }
+    const std::string prefix = (!rootText.empty() && rootText.back() == '/') ? rootText : (rootText + "/");
+    return candText.size() >= prefix.size() && candText.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool RiivoSavePathWithinRoot(const fs::path& candidate, const fs::path& sdRoot) {
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(candidate, ec);
+    if (!ec && fs::is_symlink(st)) {
+        return false;
+    }
+    // Walk ancestors up to sdRoot to reject intermediate symlinks strictly under sdRoot.
+    for (fs::path cur = candidate.parent_path(); !cur.empty() && cur != cur.parent_path();
+         cur = cur.parent_path()) {
+        ec.clear();
+        if (fs::equivalent(cur, sdRoot, ec) && !ec) {
+            break;
+        }
+        ec.clear();
+        const fs::file_status parentSt = fs::symlink_status(cur, ec);
+        if (!ec && fs::is_symlink(parentSt)) {
+            return false;
+        }
+    }
+    ec.clear();
+    const fs::path canonicalRoot = fs::weakly_canonical(sdRoot, ec);
+    if (ec || canonicalRoot.empty()) {
+        return false;
+    }
+    ec.clear();
+    const fs::path canonicalCandidate = fs::weakly_canonical(candidate, ec);
+    if (ec || canonicalCandidate.empty()) {
+        return false;
+    }
+    std::string rootText = RiivoGenericText(canonicalRoot);
+    while (rootText.size() > 1 && rootText.back() == '/') {
+        rootText.pop_back();
+    }
+    const std::string candText = RiivoGenericText(canonicalCandidate);
+    const std::string prefix = rootText == "/" ? rootText : (rootText + "/");
+    return candText.size() > prefix.size() && candText.compare(0, prefix.size(), prefix) == 0;
+}
+
 void RiivoCollectMappings(const RiivolutionContract::Patch& patch, const std::string& sdRootGeneric,
                           const std::string& xmlDirGeneric, RuntimeRiivolution::PatchSet& set) {
     const std::string patchRoot =
         RiivolutionContract::ResolvePatchRoot(sdRootGeneric, xmlDirGeneric, patch.root);
+    const fs::path sdRootPath = PathFromUtf8(sdRootGeneric);
     std::error_code ec;
 
     // Dolphin applies each patch's file patches first, then its folder
@@ -224,7 +443,7 @@ void RiivoCollectMappings(const RiivolutionContract::Patch& patch, const std::st
             continue;
         }
         const fs::path hostFile = PathFromUtf8(*resolved);
-        if (!fs::is_regular_file(hostFile, ec)) {
+        if (!RiivoPathWithinRoot(hostFile, sdRootPath) || !fs::is_regular_file(hostFile, ec)) {
             ++set.skippedExternals;
             continue;
         }
@@ -240,7 +459,7 @@ void RiivoCollectMappings(const RiivolutionContract::Patch& patch, const std::st
             continue;
         }
         const fs::path hostFolder = PathFromUtf8(*resolved);
-        if (!fs::is_directory(hostFolder, ec)) {
+        if (!RiivoPathWithinRoot(hostFolder, sdRootPath) || !fs::is_directory(hostFolder, ec)) {
             ++set.skippedExternals;
             continue;
         }
@@ -266,7 +485,12 @@ std::optional<RuntimeRiivolution::PatchSet> RiivoLoadPatchSet(const fs::path& ov
     const fs::path configXml =
         xmlSet->sdRoot / "riivolution" / "config" / (gameId.substr(0, 4) + ".xml");
     if (const auto configText = RiivoReadFile(configXml)) {
-        config = RiivolutionContract::ParseConfigString(*configText);
+        if (RiivoXmlWithinDepthBudget(*configText)) {
+            config = RiivolutionContract::ParseConfigString(*configText);
+        } else {
+            RT_LOG(RT_TAG_RIIVOLUTION) << "WARNING: " << PathToUtf8(configXml)
+                      << " exceeds XML nesting depth budget; ignoring it" << std::endl;
+        }
     }
 
     RuntimeRiivolution::PatchSet set;
@@ -275,6 +499,11 @@ std::optional<RuntimeRiivolution::PatchSet> RiivoLoadPatchSet(const fs::path& ov
         if (!text) {
             RT_LOG(RT_TAG_RIIVOLUTION) << "WARNING: cannot read " << PathToUtf8(xmlFile)
                       << std::endl;
+            continue;
+        }
+        if (!RiivoXmlWithinDepthBudget(*text)) {
+            RT_LOG(RT_TAG_RIIVOLUTION) << "WARNING: " << PathToUtf8(xmlFile)
+                      << " exceeds XML nesting depth budget; ignoring it" << std::endl;
             continue;
         }
 
@@ -295,6 +524,11 @@ std::optional<RuntimeRiivolution::PatchSet> RiivoLoadPatchSet(const fs::path& ov
             RiivolutionContract::ApplyConfigDefaults(*disc, *config);
         }
         RiivolutionContract::ApplySelections(*disc, manifestSelections);
+        if (!RiivoPatchExpansionWithinBudget(*disc)) {
+            RT_LOG(RT_TAG_RIIVOLUTION) << "WARNING: " << PathToUtf8(xmlFile)
+                      << " exceeds patch expansion budget; ignoring it" << std::endl;
+            continue;
+        }
 
         const auto activePatches = disc->GeneratePatches(gameId);
         const std::string xmlDirGeneric = RiivoGenericText(xmlFile.parent_path());
@@ -309,12 +543,17 @@ std::optional<RuntimeRiivolution::PatchSet> RiivoLoadPatchSet(const fs::path& ov
             if (const auto* savegame = RiivolutionContract::FindSavegamePatch(activePatches)) {
                 if (const auto resolvedSave = RiivolutionContract::MakeAbsoluteFromRelative(
                         sdRootGeneric, xmlDirGeneric, savegame->external)) {
-                    state.saveRedirect =
-                        RuntimeRiivolution::SaveRedirect{PathFromUtf8(*resolvedSave),
-                                                         savegame->clone};
-                    RT_LOG(RT_TAG_RIIVOLUTION) << "savegame redirect: "
-                              << PathToUtf8(state.saveRedirect->hostDirectory)
-                              << (savegame->clone ? " (clone)" : "") << std::endl;
+                    const fs::path saveHostDir = PathFromUtf8(*resolvedSave);
+                    if (!RiivoSavePathWithinRoot(saveHostDir, xmlSet->sdRoot)) {
+                        RT_LOG(RT_TAG_RIIVOLUTION) << "WARNING: rejecting unsafe savegame redirect outside SD root: "
+                                                   << PathToUtf8(saveHostDir) << std::endl;
+                    } else {
+                        state.saveRedirect =
+                            RuntimeRiivolution::SaveRedirect{saveHostDir, savegame->clone};
+                        RT_LOG(RT_TAG_RIIVOLUTION) << "savegame redirect: "
+                                  << PathToUtf8(state.saveRedirect->hostDirectory)
+                                  << (savegame->clone ? " (clone)" : "") << std::endl;
+                    }
                 }
             }
         }

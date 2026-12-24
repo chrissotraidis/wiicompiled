@@ -192,7 +192,8 @@ extern "C" void SelectThread_801a9c08(CpuContext* ctx)
             ::Memory::Write16(runningContext + 0x2C8u, 1);
             
             // Add running thread back to its priority queue
-            const int32_t prio = static_cast<int32_t>(::Memory::Read32(runningContext + 0x2D0u));
+            const int32_t prio = std::clamp(
+                static_cast<int32_t>(::Memory::Read32(runningContext + 0x2D0u)), 0, 31);
             LinkThreadOnRunQueue(runningContext, prio);
             MarkRunQueuePending(prio);
         }
@@ -503,6 +504,12 @@ extern "C" void OSLockMutex_HLE_801a7ee4(CpuContext* ctx)
                 break;
             }
 
+            if (::Memory::Read32(kSchedulerIdleFlagAddr) != 0) {
+                RT_LOG(RT_TAG_OS) << "OSLockMutex: contended mutex 0x" << std::hex << mutexPtr
+                                  << " while scheduler disabled (owner=0x" << ownerThread << ")"
+                                  << std::dec << std::endl;
+                break;
+            }
             ::Memory::Write32(currentThread + kThreadMutexOffset, mutexPtr);
             const int32_t priority =
                 static_cast<int32_t>(::Memory::Read32(currentThread + kThreadPriorityOffset));
@@ -538,12 +545,18 @@ extern "C" void OSUnlockMutex_HLE_801a7fc0(CpuContext* ctx)
         }
 
         if (::Memory::Read32(mutexPtr + kMutexOwnerOffset) == currentThread) {
-            const uint32_t count = ::Memory::Read32(mutexPtr + kMutexCountOffset) - 1u;
+            const uint32_t prevCount = ::Memory::Read32(mutexPtr + kMutexCountOffset);
+            if (prevCount == 0) {
+                OS__RestoreInterrupts_801a65d4(irqState);
+                return;
+            }
+            const uint32_t count = prevCount - 1u;
             ::Memory::Write32(mutexPtr + kMutexCountOffset, count);
             if (count == 0) {
                 UnlinkMutexFromThread(currentThread, mutexPtr);
                 ::Memory::Write32(mutexPtr + kMutexOwnerOffset, 0);
 
+                bool priorityDropped = false;
                 const int32_t effectivePriority =
                     static_cast<int32_t>(::Memory::Read32(currentThread + kThreadPriorityOffset));
                 const int32_t basePriority =
@@ -552,10 +565,18 @@ extern "C" void OSUnlockMutex_HLE_801a7fc0(CpuContext* ctx)
                     const int32_t recomputedPriority = ComputeThreadEffectivePriority(currentThread);
                     ::Memory::Write32(currentThread + kThreadPriorityOffset,
                                       static_cast<uint32_t>(recomputedPriority));
+                    priorityDropped = recomputedPriority > effectivePriority;
                 }
 
                 cpu->gpr[3] = mutexPtr;
                 OSWakeupThread_HLE_801aaaa4(cpu);
+                if (priorityDropped) {
+                    ::Memory::Write32(kSchedulerReschedCounterAddr, 1);
+                    if (!VI_HLE_IsAdvancingRetrace()) {
+                        cpu->gpr[3] = 0;
+                        SelectThread_801a9c08(cpu);
+                    }
+                }
             }
         }
     } catch (const ::Memory::AccessViolation& e) {

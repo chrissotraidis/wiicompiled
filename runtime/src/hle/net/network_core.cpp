@@ -245,6 +245,8 @@ int32_t TranslateSocketError(int err, bool isReadWrite) {
         return -SO_ENOMEM;
     case WSAENETRESET:
         return -SO_ENETRESET;
+    case WSAETIMEDOUT:
+        return -SO_ETIMEDOUT;
     case WSAEWOULDBLOCK:
         return isReadWrite ? -SO_EAGAIN : -SO_EINPROGRESS;
     default:
@@ -282,6 +284,8 @@ int32_t TranslateSocketError(int err, bool isReadWrite) {
         return -SO_ENOMEM;
     case ENETRESET:
         return -SO_ENETRESET;
+    case ETIMEDOUT:
+        return -SO_ETIMEDOUT;
 #if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
     case EWOULDBLOCK:
 #endif
@@ -479,7 +483,7 @@ int32_t ReconnectWiiSocket(WiiSocket& socket, uint16_t port) {
     const int nativeErr = ret < 0 ? NormalizeConnectError(NativeLastError()) : 0;
     int32_t result = 0;
     if (ret < 0 && IsWouldBlockError(nativeErr)) {
-        result = FinishNonBlockingConnect(native, 10000);
+        result = FinishNonBlockingConnect(native, 3000);
     } else if (ret < 0) {
         result = SocketErrorResult(nativeErr, false);
     } else {

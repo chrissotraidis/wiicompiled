@@ -19,6 +19,7 @@ struct RecordedFrame {
 
 void begin_recording(FramePacket& packet, size_t frameSlot);
 RecordedFrame end_recording();
+void recycle_frame_command_lists(FramePacket& packet);
 void shutdown_recording();
 void increment_merged_draw_count() noexcept;
 

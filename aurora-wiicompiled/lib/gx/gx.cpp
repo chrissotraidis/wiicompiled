@@ -6,6 +6,7 @@
 #include "../webgpu/gpu.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
+#include "../gfx/frame.hpp"
 #include "../gfx/resources.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/resource_cache.hpp"
@@ -26,6 +27,12 @@
 #include <utility>
 
 static aurora::Module Log("aurora::gx");
+
+namespace aurora::gfx {
+uint64_t bind_group_cache_generation() noexcept;
+bool touch_bind_group(BindGroupRef id);
+WGPUSampler sampler_ref_raw(const wgpu::SamplerDescriptor& descriptor);
+} // namespace aurora::gfx
 
 namespace aurora::gx {
 using webgpu::g_device;
@@ -427,8 +434,9 @@ gfx::ClipRect mapped_render_scissor() noexcept {
 }
 
 void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
-  if (viewport.left != g_gxState.logicalViewport.left || viewport.width != g_gxState.logicalViewport.width ||
-      viewport.height != g_gxState.logicalViewport.height) {
+  if (viewport.left != g_gxState.logicalViewport.left || viewport.top != g_gxState.logicalViewport.top ||
+      viewport.width != g_gxState.logicalViewport.width || viewport.height != g_gxState.logicalViewport.height ||
+      viewport.znear != g_gxState.logicalViewport.znear || viewport.zfar != g_gxState.logicalViewport.zfar) {
     g_gxState.dirty |= DirtyUniform;
   }
   g_gxState.logicalViewport = viewport;
@@ -439,8 +447,9 @@ void set_logical_viewport(const gfx::Viewport& viewport) noexcept {
 }
 
 void set_render_viewport(const gfx::Viewport& viewport) noexcept {
-  if (viewport.left != g_gxState.renderViewport.left || viewport.width != g_gxState.renderViewport.width ||
-      viewport.height != g_gxState.renderViewport.height) {
+  if (viewport.left != g_gxState.renderViewport.left || viewport.top != g_gxState.renderViewport.top ||
+      viewport.width != g_gxState.renderViewport.width || viewport.height != g_gxState.renderViewport.height ||
+      viewport.znear != g_gxState.renderViewport.znear || viewport.zfar != g_gxState.renderViewport.zfar) {
     g_gxState.dirty |= DirtyUniform;
   }
   g_gxState.renderViewport = viewport;
@@ -652,24 +661,33 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
     }
     return factor;
   };
-  config = {
-      .shaderConfig = config.shaderConfig,
-      .depthFunc = g_gxState.depthFunc,
-      .cullMode = cullMode,
-      .blendMode = g_gxState.blendMode,
-      .blendFacSrc = blendFactor(g_gxState.blendFacSrc),
-      .blendFacDst = blendFactor(g_gxState.blendFacDst),
-      .blendOp = g_gxState.blendOp,
-      .dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX,
-      .polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset),
-      .polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale),
-      .polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp),
-      .depthCompare = g_gxState.depthCompare,
-      .depthUpdate = g_gxState.depthUpdate,
-      .alphaUpdate = alphaUpdate,
-      .colorUpdate = g_gxState.colorUpdate,
-  };
+  config.depthFunc = g_gxState.depthFunc;
+  config.cullMode = cullMode;
+  config.blendMode = g_gxState.blendMode;
+  config.blendFacSrc = blendFactor(g_gxState.blendFacSrc);
+  config.blendFacDst = blendFactor(g_gxState.blendFacDst);
+  config.blendOp = g_gxState.blendOp;
+  config.dstAlpha = (!alphaUpdate || g_gxState.dstAlpha == UINT32_MAX) ? UINT32_MAX
+                                                                        : (g_gxState.dstAlpha == 0 ? 0u : 1u);
+  config.polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset);
+  config.polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale);
+  config.polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp);
+  config.depthCompare = g_gxState.depthCompare;
+  config.depthUpdate = g_gxState.depthUpdate;
+  config.alphaUpdate = alphaUpdate;
+  config.colorUpdate = g_gxState.colorUpdate;
 }
+
+struct BindGroupFrontCacheEntry {
+  std::array<WGPUTextureView, MaxTextures> views{};
+  std::array<WGPUSampler, MaxTextures> samplers{};
+  uint64_t hash = 0;
+  uint64_t generation = 0;
+  uint32_t lastTouchedFrame = UINT32_MAX;
+  gfx::BindGroupRef ref{};
+  bool valid = false;
+};
+static std::array<BindGroupFrontCacheEntry, 1024> s_bindGroupFrontCache{};
 
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   ZoneScoped;
@@ -679,21 +697,44 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
     return {};
   }
 
+  std::array<WGPUTextureView, MaxTextures> views{};
+  std::array<WGPUSampler, MaxTextures> samplers{};
+  uint64_t keyHash = 0xcbf29ce484222325ULL;
+  for (u32 i = 0; i < MaxTextures; ++i) {
+    const auto& tex = g_gxState.textures[i];
+    if (tex && (info.sampledTextures[i] || info.sampledIndTextures[i])) {
+      views[i] = tex.ref->sampleTextureView.Get();
+      samplers[i] = gfx::sampler_ref_raw(tex.get_descriptor());
+    } else {
+      views[i] = sEmptyTextureView.Get();
+      samplers[i] = sEmptySampler.Get();
+    }
+    keyHash ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(views[i]));
+    keyHash *= 0x100000001b3ULL;
+    keyHash ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(samplers[i]));
+    keyHash *= 0x100000001b3ULL;
+  }
+
+  const uint64_t cacheGen = gfx::bind_group_cache_generation();
+  const uint32_t frame = gfx::current_frame();
+  auto& slot = s_bindGroupFrontCache[keyHash & (s_bindGroupFrontCache.size() - 1)];
+  if (slot.valid && slot.generation == cacheGen && slot.hash == keyHash && slot.views == views &&
+      slot.samplers == samplers) {
+    if (slot.lastTouchedFrame == frame || gfx::touch_bind_group(slot.ref)) {
+      slot.lastTouchedFrame = frame;
+      return {.textureBindGroup = slot.ref};
+    }
+  }
+
   // Using C WGPU types instead of C++ wrappers to avoid destructor overhead
   std::array<WGPUBindGroupEntry, MaxTextures * 2> textureEntries{};
   for (u32 i = 0; i < MaxTextures; ++i) {
-    const auto& tex = g_gxState.textures[i];
     WGPUBindGroupEntry& textureEntry = textureEntries[i * 2];
     WGPUBindGroupEntry& samplerEntry = textureEntries[i * 2 + 1];
     textureEntry.binding = i * 2;
+    textureEntry.textureView = views[i];
     samplerEntry.binding = i * 2 + 1;
-    if (tex && (info.sampledTextures[i] || info.sampledIndTextures[i])) {
-      textureEntry.textureView = tex.ref->sampleTextureView.Get();
-      samplerEntry.sampler = gfx::sampler_ref(tex.get_descriptor()).Get();
-    } else {
-      textureEntry.textureView = sEmptyTextureView.Get();
-      samplerEntry.sampler = sEmptySampler.Get();
-    }
+    samplerEntry.sampler = samplers[i];
   }
   const WGPUBindGroupDescriptor textureBindGroupDescriptor{
       .label = {"GX Texture Bind Group", WGPU_STRLEN},
@@ -701,9 +742,15 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
       .entryCount = textureEntries.size(),
       .entries = textureEntries.data(),
   };
-  return {
-      .textureBindGroup = gfx::bind_group_ref(textureBindGroupDescriptor),
-  };
+  const auto ref = gfx::bind_group_ref(textureBindGroupDescriptor);
+  slot.views = views;
+  slot.samplers = samplers;
+  slot.hash = keyHash;
+  slot.generation = gfx::bind_group_cache_generation();
+  slot.lastTouchedFrame = frame;
+  slot.ref = ref;
+  slot.valid = true;
+  return {.textureBindGroup = ref};
 }
 
 void initialize() noexcept {
@@ -784,7 +831,13 @@ void initialize() noexcept {
 
 void shutdown() noexcept {
   // TODO we should probably store this all in g_state.gx instead
+  s_bindGroupFrontCache.fill({});
   sTextureBindGroupLayout = {};
+  sPipelineLayout = {};
+  g_emptyTextureBindGroup = {};
+  sEmptySampler = {};
+  sEmptyTextureView = {};
+  sEmptyTexture = {};
   for (auto& item : g_gxState.textures) {
     item.ref.reset();
   }

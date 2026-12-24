@@ -23,6 +23,7 @@
 using namespace std::string_view_literals;
 
 namespace aurora::gamepad {
+static std::mutex g_standardGamepadBridgeMutex;
 absl::flat_hash_map<Uint32, GameController> g_GameControllers;
 static void (*g_wpadUpdate)() = nullptr;
 static void (*g_wpadShutdown)() = nullptr;
@@ -452,6 +453,7 @@ Sint32 get_instance_for_player(uint32_t player) noexcept {
 }
 
 SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
+  std::scoped_lock lock(g_standardGamepadBridgeMutex);
   if (g_GameControllers.contains(which)) {
     return which;
   }
@@ -525,6 +527,7 @@ SDL_JoystickID add_controller(SDL_JoystickID which) noexcept {
 }
 
 bool refresh_controller(SDL_JoystickID instance) noexcept {
+  std::scoped_lock lock(g_standardGamepadBridgeMutex);
   const auto it = g_GameControllers.find(instance);
   if (it == g_GameControllers.end()) {
     return false;
@@ -539,6 +542,7 @@ bool refresh_controller(SDL_JoystickID instance) noexcept {
 }
 
 void remove_controller(Uint32 instance) noexcept {
+  std::scoped_lock lock(g_standardGamepadBridgeMutex);
   g_connectSlots.erase(instance);
   if (auto it = g_GameControllers.find(instance); it != g_GameControllers.end()) {
     Log.info("Removed controller '{}' (instance {})",
@@ -685,6 +689,7 @@ void get_mouse_scroll(float* scrollX, float* scrollY) noexcept {
 }
 
 void shutdown() noexcept {
+  std::scoped_lock lock(g_standardGamepadBridgeMutex);
 	set_mouse_pointer(0, 0, false);
 
   if (g_wpadShutdown) {
@@ -707,7 +712,6 @@ namespace aurora::input {
 using namespace aurora::gamepad;
 namespace {
 std::atomic_bool g_standardGamepadsActive{true};
-std::mutex g_standardGamepadBridgeMutex;
 } // namespace
 
 static GameController* resolve_standard_gamepad(

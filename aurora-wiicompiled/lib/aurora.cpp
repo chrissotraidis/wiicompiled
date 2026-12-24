@@ -200,6 +200,7 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
         windowCreated = true;
       } else {
         rememberGraphicsError();
+        webgpu::release_surface();
         window::destroy_window();
       }
     } else {
@@ -212,7 +213,7 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
     }
   }
 
-  if (!windowCreated) {
+  const auto tryPreferredBackends = [&](bool allowCpu) {
     for (const auto backendType : PreferredBackendOrder) {
       selectedBackend = backendType;
 
@@ -221,14 +222,23 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
         continue;
       }
 
-      if (webgpu::initialize(selectedBackend, config.allowCpuAdapter)) {
+      if (webgpu::initialize(selectedBackend, allowCpu)) {
         windowCreated = true;
         break;
       } else {
         rememberGraphicsError();
+        webgpu::release_surface();
         window::destroy_window();
       }
     }
+  };
+
+  if (!windowCreated) {
+    tryPreferredBackends(config.allowCpuAdapter);
+  }
+  if (!windowCreated && !config.allowCpuAdapter) {
+    Log.warn("No hardware graphics adapter available; retrying with CPU adapter fallback");
+    tryPreferredBackends(true);
   }
 
   if (!windowCreated) {
@@ -298,12 +308,19 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   };
 }
 
+#ifdef AURORA_ENABLE_GX
+static WGPUTextureView g_cachedPresentView = nullptr;
+static wgpu::BindGroup g_cachedPresentBindGroup;
+#endif
+
 void shutdown() noexcept {
   video::shutdown();
   audio::shutdown();
 #ifdef AURORA_ENABLE_GX
   gx::fifo::shutdown();
   gfx::render_worker::synchronize();
+  g_cachedPresentView = nullptr;
+  g_cachedPresentBindGroup = {};
 #ifdef AURORA_ENABLE_RMLUI
   rmlui::shutdown();
 #endif
@@ -340,10 +357,10 @@ bool begin_frame_window() noexcept {
       return false;
     }
 
-    if (!g_surface) {
+    if (!webgpu::g_surfaceActive.load(std::memory_order_acquire)) {
       webgpu::refresh_surface(true);
 
-      if (!g_surface) {
+      if (!webgpu::g_surfaceActive.load(std::memory_order_acquire)) {
         return false;
       }
     }
@@ -461,7 +478,11 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           presentBindGroup = rmlBindGroup;
         } else {
           const auto& resampledSource = webgpu::resample_present_source(encoder, viewport, presentSource);
-          presentBindGroup = webgpu::create_copy_bind_group(resampledSource);
+          if (!g_cachedPresentBindGroup || g_cachedPresentView != resampledSource.view.Get()) {
+            g_cachedPresentView = resampledSource.view.Get();
+            g_cachedPresentBindGroup = webgpu::create_copy_bind_group(resampledSource);
+          }
+          presentBindGroup = g_cachedPresentBindGroup;
         }
 
         {
@@ -585,7 +606,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           break;
         case wgpu::SurfaceGetCurrentTextureStatus::Error:
           Log.warn("Surface texture is {}, dropping surface", magic_enum::enum_name(surfaceStatus));
-          g_surface = {};
+          webgpu::release_surface();
           break;
         default:
           if (!window::is_presentable()) {
@@ -629,7 +650,12 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       present(slotEncoder, false, true);
     }
     gfx::presentation::wait_until(deadline(slots));
-    present(encoder, true, admit(deadline(slots)));
+    // Always present native frames (never drop under FIFO VSync), while still deducting
+    // display credit when interpolation slots are active so backpressure remains accurate.
+    if (slots != 0 && blockingPresent) {
+      (void)admit(deadline(slots));
+    }
+    present(encoder, true, true);
 
     for (auto& callback : afterSubmitCallbacks) {
       if (callback) {

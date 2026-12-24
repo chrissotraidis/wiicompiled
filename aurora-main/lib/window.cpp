@@ -44,8 +44,8 @@ Module Log("aurora::window");
 
 SDL_Window* g_window;
 SDL_Renderer* g_renderer;
-float g_frameBufferScale = 0.f;
-bool g_frameBufferAspectFit = true;
+std::atomic<float> g_frameBufferScale{0.f};
+std::atomic_bool g_frameBufferAspectFit{true};
 std::mutex g_presentAspectMutex;
 std::atomic_bool g_forceAspect169{false};
 bool g_presentSurfaceFill = false;
@@ -463,6 +463,7 @@ bool create_window(AuroraBackend backend) {
   TRY(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, flags), "Failed to set {}: {}",
       SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, SDL_GetError());
   g_window = SDL_CreateWindowWithProperties(props);
+  SDL_DestroyProperties(props);
   if (g_window == nullptr) {
     Log.error("Failed to create window: {}", SDL_GetError());
     return false;
@@ -488,6 +489,7 @@ bool create_renderer() {
   TRY(SDL_SetNumberProperty(props, SDL_PROP_RENDERER_CREATE_PRESENT_VSYNC_NUMBER, SDL_RENDERER_VSYNC_DISABLED),
       "Failed to set {}: {}", SDL_PROP_RENDERER_CREATE_PRESENT_VSYNC_NUMBER, SDL_GetError());
   g_renderer = SDL_CreateRendererWithProperties(props);
+  SDL_DestroyProperties(props);
   if (g_renderer == nullptr) {
     Log.error("Failed to create renderer: {}", SDL_GetError());
     return false;
@@ -569,11 +571,12 @@ AuroraWindowSize get_window_size() {
   int fb_w = native_fb_w;
   int fb_h = native_fb_h;
   const auto [baseW, baseH] = vi::configured_fb_size();
+  const float fbScale = g_frameBufferScale.load(std::memory_order_acquire);
   if (g_forceAspect169.load(std::memory_order_acquire) && native_fb_w > 0 && native_fb_h > 0) {
-    if (g_frameBufferScale > 0.f && baseW > 0 && baseH > 0) {
+    if (fbScale > 0.f && baseW > 0 && baseH > 0) {
       const auto [scaledW, scaledH] =
           scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH),
-                                       g_frameBufferScale, 16.f / 9.f);
+                                       fbScale, 16.f / 9.f);
       fb_w = scaledW;
       fb_h = scaledH;
     } else {
@@ -582,9 +585,9 @@ AuroraWindowSize get_window_size() {
       fb_h = std::min(native_fb_h,
                       std::max(1, static_cast<int>(std::lround(native_fb_w * (9.f / 16.f)))));
     }
-  } else if (g_frameBufferAspectFit && baseW > 0 && baseH > 0) {
-    float renderScale = g_frameBufferScale > 0.f ? g_frameBufferScale : 1.f;
-    if (g_frameBufferScale <= 0.f) {
+  } else if (g_frameBufferAspectFit.load(std::memory_order_acquire) && baseW > 0 && baseH > 0) {
+    float renderScale = fbScale > 0.f ? fbScale : 1.f;
+    if (fbScale <= 0.f) {
       renderScale = std::min(static_cast<float>(native_fb_w) / static_cast<float>(baseW),
                              static_cast<float>(native_fb_h) / static_cast<float>(baseH));
       if (renderScale < 1.f) {
@@ -593,9 +596,9 @@ AuroraWindowSize get_window_size() {
     }
     fb_w = std::max(1, static_cast<int>(std::lround(static_cast<float>(baseW) * renderScale)));
     fb_h = std::max(1, static_cast<int>(std::lround(static_cast<float>(baseH) * renderScale)));
-  } else if (g_frameBufferScale > 0.f && baseW > 0 && baseH > 0) {
+  } else if (fbScale > 0.f && baseW > 0 && baseH > 0) {
     const auto [scaledW, scaledH] =
-        scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH), g_frameBufferScale,
+        scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH), fbScale,
                                      static_cast<float>(fb_w) / static_cast<float>(fb_h));
     fb_w = scaledW;
     fb_h = scaledH;
@@ -814,19 +817,17 @@ void set_frame_buffer_scale(float scale) {
   if (scale < 0.f) {
     scale = 0.f;
   }
-  if (g_frameBufferScale == scale) {
+  if (g_frameBufferScale.exchange(scale, std::memory_order_acq_rel) == scale) {
     return;
   }
-  g_frameBufferScale = scale;
   request_frame_buffer_resize();
 }
 
 void set_frame_buffer_aspect_fit(bool fit) {
-  if (g_frameBufferAspectFit == fit) {
+  if (g_frameBufferAspectFit.exchange(fit, std::memory_order_acq_rel) == fit) {
     return;
   }
 
-  g_frameBufferAspectFit = fit;
   request_frame_buffer_resize();
 }
 

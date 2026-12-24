@@ -3,6 +3,7 @@
 #include "gx_cp_decode.h"
 #include "isa/big_endian.h"
 
+#include <bit>
 #include <cstdlib>
 #include <unordered_map>
 #include <type_traits>
@@ -538,23 +539,39 @@ static uint64_t HashScanLayoutState() {
     if (!g_hleGxState.vtxLayoutHashDirty) {
         return g_hleGxState.vtxLayoutHash;
     }
-    uint64_t hash = 1469598103934665603ull;
-    auto mix = [&hash](uint32_t value) {
-        hash ^= static_cast<uint64_t>(value);
-        hash *= 1099511628211ull;
+    struct LayoutShadow {
+        bool initialized = false;
+        std::array<uint32_t, 26> desc{};
+        std::array<std::array<uint32_t, 26>, 8> rows{};
+        std::array<uint64_t, 9> hashes{}; // [0] = desc hash, [1..8] = per-vtxfmt row hash
     };
+    static thread_local LayoutShadow s_shadow;
+
+    std::array<uint32_t, 26> curDesc{};
     for (int attr = 0; attr < 26; ++attr) {
-        mix(static_cast<uint32_t>(g_hleGxState.vtxDesc[attr]));
+        curDesc[attr] = static_cast<uint32_t>(g_hleGxState.vtxDesc[attr]);
+    }
+    if (!s_shadow.initialized || curDesc != s_shadow.desc) {
+        s_shadow.desc = curDesc;
+        s_shadow.hashes[0] = static_cast<uint64_t>(XXH3_64bits(curDesc.data(), sizeof(curDesc)));
     }
     for (int fmt = 0; fmt < 8; ++fmt) {
+        std::array<uint32_t, 26> curRow{};
         for (int attr = 0; attr < 26; ++attr) {
             const auto& f = g_hleGxState.vtxAttrFmt[fmt][attr];
-            mix(static_cast<uint32_t>(f.cnt));
-            mix(static_cast<uint32_t>(f.type));
-            mix(static_cast<uint32_t>(f.frac));
+            curRow[attr] = (static_cast<uint32_t>(f.cnt) & 0xFFu) |
+                           ((static_cast<uint32_t>(f.type) & 0xFFu) << 8u) |
+                           ((static_cast<uint32_t>(f.frac) & 0xFFu) << 16u);
+        }
+        if (!s_shadow.initialized || curRow != s_shadow.rows[fmt]) {
+            s_shadow.rows[fmt] = curRow;
+            s_shadow.hashes[fmt + 1] =
+                static_cast<uint64_t>(XXH3_64bits(curRow.data(), sizeof(curRow)));
         }
     }
-    g_hleGxState.vtxLayoutHash = hash;
+    s_shadow.initialized = true;
+    g_hleGxState.vtxLayoutHash =
+        static_cast<uint64_t>(XXH3_64bits(s_shadow.hashes.data(), sizeof(s_shadow.hashes)));
     g_hleGxState.vtxLayoutHashDirty = false;
     return g_hleGxState.vtxLayoutHash;
 }
@@ -1166,9 +1183,12 @@ static std::vector<uint8_t>& FlattenDisplayListScratch() {
 }
 
 static bool s_appliedVtxDescValid = false;
+static bool s_appliedVtxDescPublishedMatchesHle = false;
+static uint32_t s_appliedVtxDescPublishedGen = 0;
+static uint32_t s_appliedIndexedAttrMask = 0;
 static std::array<GXAttrType, 26> s_appliedVtxDesc{};
 static std::array<GXAttrType, 26> s_appliedSourceVtxDesc{};
-static bool s_appliedVtxAttrFmtValid = false;
+static uint8_t s_appliedVtxAttrFmtValidMask = 0;
 static VtxAttrFmt s_appliedVtxAttrFmt[8][26]{};
 
 struct AppliedArrayState {
@@ -1188,7 +1208,9 @@ static uint32_t s_appliedVtxStateGeneration = 0;
 
 static void InvalidateAppliedAuroraState() {
     s_appliedVtxDescValid = false;
-    s_appliedVtxAttrFmtValid = false;
+    s_appliedVtxDescPublishedMatchesHle = false;
+    s_appliedIndexedAttrMask = 0;
+    s_appliedVtxAttrFmtValidMask = 0;
     s_appliedVtxStateMatchesHle = false;
     for (auto& array : s_appliedArrays) {
         array.valid = false;
@@ -1197,23 +1219,39 @@ static void InvalidateAppliedAuroraState() {
 
 static void SyncAppliedVtxStateFromHleReal() {
     // skip the republish only when the mirror is already an exact copy of
-    // HLE state
-    if (s_appliedVtxStateMatchesHle && s_appliedVtxDescValid && s_appliedVtxAttrFmtValid &&
+    // HLE state for the currently valid subset
+    if (s_appliedVtxStateMatchesHle &&
         s_appliedVtxStateGeneration == g_hleGxState.vtxStateGeneration) {
         return;
     }
-    // Both mirrors are dense arrays of the same trivially copyable element types
-    // as their HLE counterparts, so publish them with three memcpys instead of
-    // 234 individual element assignments.
+    // Never mark invalidated descriptors or VAT rows valid without pushing them to Aurora.
     static_assert(sizeof(s_appliedVtxDesc) == sizeof(g_hleGxState.vtxDesc));
     static_assert(sizeof(s_appliedSourceVtxDesc) == sizeof(g_hleGxState.vtxDesc));
     static_assert(sizeof(s_appliedVtxAttrFmt) == sizeof(g_hleGxState.vtxAttrFmt));
-    std::memcpy(s_appliedVtxDesc.data(), g_hleGxState.vtxDesc, sizeof(g_hleGxState.vtxDesc));
-    std::memcpy(s_appliedSourceVtxDesc.data(), g_hleGxState.vtxDesc, sizeof(g_hleGxState.vtxDesc));
-    s_appliedVtxDescValid = true;
-
-    std::memcpy(s_appliedVtxAttrFmt, g_hleGxState.vtxAttrFmt, sizeof(g_hleGxState.vtxAttrFmt));
-    s_appliedVtxAttrFmtValid = true;
+    if (s_appliedVtxDescValid) {
+        std::memcpy(s_appliedVtxDesc.data(), g_hleGxState.vtxDesc, sizeof(g_hleGxState.vtxDesc));
+        std::memcpy(s_appliedSourceVtxDesc.data(), g_hleGxState.vtxDesc, sizeof(g_hleGxState.vtxDesc));
+        uint32_t indexedMask = 0;
+        for (int attr = 0; attr <= static_cast<int>(GX_VA_TEX7); ++attr) {
+            if (attr == GX_VA_NBT) continue;
+            const GXAttr gxAttr = static_cast<GXAttr>(attr);
+            if (IsMatrixIndexAttr(gxAttr)) continue;
+            const GXAttrType type = s_appliedVtxDesc[attr];
+            if (type == GX_INDEX8 || type == GX_INDEX16) {
+                indexedMask |= (1u << attr);
+            }
+        }
+        s_appliedIndexedAttrMask = indexedMask;
+    }
+    if (s_appliedVtxAttrFmtValidMask == 0xFFu) {
+        std::memcpy(s_appliedVtxAttrFmt, g_hleGxState.vtxAttrFmt, sizeof(g_hleGxState.vtxAttrFmt));
+    } else if (s_appliedVtxAttrFmtValidMask != 0) {
+        for (int fmt = 0; fmt < 8; ++fmt) {
+            if ((s_appliedVtxAttrFmtValidMask & static_cast<uint8_t>(1u << fmt)) != 0) {
+                std::memcpy(s_appliedVtxAttrFmt[fmt], g_hleGxState.vtxAttrFmt[fmt], sizeof(g_hleGxState.vtxAttrFmt[fmt]));
+            }
+        }
+    }
 
     s_appliedVtxStateMatchesHle = true;
     s_appliedVtxStateGeneration = g_hleGxState.vtxStateGeneration;
@@ -1245,19 +1283,38 @@ static bool AuroraVtxDescMatchesLive(GXAttr attr, GXAttrType expected) {
 
 static void ApplyAuroraVtxDesc() {
     const bool hadValidState = s_appliedVtxDescValid;
+    if (hadValidState && s_appliedVtxDescPublishedMatchesHle &&
+        s_appliedVtxDescPublishedGen == g_hleGxState.vtxStateGeneration) {
+        uint32_t mask = s_appliedIndexedAttrMask;
+        while (mask != 0) {
+            const int attr = std::countr_zero(mask);
+            mask &= mask - 1u;
+            const GXAttr gxAttr = static_cast<GXAttr>(attr);
+            const GXAttrType type = s_appliedVtxDesc[attr];
+            if (!AuroraVtxDescMatchesLive(gxAttr, type)) {
+                GXSetVtxDesc(gxAttr, type);
+            }
+        }
+        return;
+    }
     if (!hadValidState) {
         s_appliedVtxStateMatchesHle = false;
     }
+    uint32_t indexedMask = 0;
     for (int attr = 0; attr < 26; ++attr) {
         if (attr == GX_VA_NBT) continue;
         const GXAttr gxAttr = static_cast<GXAttr>(attr);
         const GXAttrType type = g_hleGxState.vtxDesc[attr];
+        const bool isIndexedLiveAttr = !IsMatrixIndexAttr(gxAttr) && gxAttr <= GX_VA_TEX7 &&
+                                       (type == GX_INDEX8 || type == GX_INDEX16);
+        if (isIndexedLiveAttr) {
+            indexedMask |= (1u << attr);
+        }
         bool needsPublish = !hadValidState || s_appliedVtxDesc[attr] != type;
         // GXGetVtxDesc only decodes GX_VA_PNMTXIDX..GX_VA_TEX7; the XF array
         // pseudo-attributes above GX_VA_TEX7 have no CP descriptor bits, so
         // probing them would always report GX_NONE and republish a no-op.
-        if (!needsPublish && !IsMatrixIndexAttr(gxAttr) && gxAttr <= GX_VA_TEX7 &&
-            (type == GX_INDEX8 || type == GX_INDEX16)) {
+        if (!needsPublish && isIndexedLiveAttr) {
             needsPublish = !AuroraVtxDescMatchesLive(gxAttr, type);
         }
         if (needsPublish) {
@@ -1269,7 +1326,10 @@ static void ApplyAuroraVtxDesc() {
             s_appliedSourceVtxDesc[attr] = type;
         }
     }
+    s_appliedIndexedAttrMask = indexedMask;
     s_appliedVtxDescValid = true;
+    s_appliedVtxDescPublishedMatchesHle = true;
+    s_appliedVtxDescPublishedGen = g_hleGxState.vtxStateGeneration;
 }
 
 // Size of one element of the guest array an indexed attribute reads from. An
@@ -1282,27 +1342,36 @@ static uint32_t GetIndexedAttrElementSizeBytes(GXAttr attr, const VtxAttrFmt& fm
 }
 
 static void ApplyAuroraVtxAttrFmt(GXVtxFmt fmt) {
-    const bool hadValidState = s_appliedVtxAttrFmtValid;
-    // Rows other than `fmt` keep their contents and every write below copies
-    // g_hleGxState, so an already-matching mirror still matches. Only the rebuild
-    // from an invalidated mirror leaves the untouched rows divergent.
-    if (!hadValidState) {
+    if (static_cast<uint32_t>(fmt) >= GX_MAX_VTXFMT) {
+        return;
+    }
+    const uint8_t rowBit = static_cast<uint8_t>(1u << static_cast<uint32_t>(fmt));
+    const bool hadValidRow = (s_appliedVtxAttrFmtValidMask & rowBit) != 0;
+    if (hadValidRow && s_appliedVtxStateMatchesHle &&
+        s_appliedVtxStateGeneration == g_hleGxState.vtxStateGeneration) {
+        return;
+    }
+    if (!hadValidRow) {
         s_appliedVtxStateMatchesHle = false;
     }
     for (int attr = 0; attr < 26; ++attr) {
         if (attr == GX_VA_NBT) continue;
         if (IsMatrixIndexAttr(static_cast<GXAttr>(attr))) continue;
         const auto& f = g_hleGxState.vtxAttrFmt[fmt][attr];
-        if (hadValidState && SameVtxAttrFmt(s_appliedVtxAttrFmt[fmt][attr], f)) {
+        if (hadValidRow && SameVtxAttrFmt(s_appliedVtxAttrFmt[fmt][attr], f)) {
             continue;
         }
         GXSetVtxAttrFmt(fmt, static_cast<GXAttr>(attr), f.cnt, f.type, f.frac);
         s_appliedVtxAttrFmt[fmt][attr] = f;
     }
-    s_appliedVtxAttrFmtValid = true;
+    s_appliedVtxAttrFmtValidMask |= rowBit;
 }
 
 static void ApplyAuroraVtxAttrFmtAll() {
+    if (s_appliedVtxAttrFmtValidMask == 0xFFu && s_appliedVtxStateMatchesHle &&
+        s_appliedVtxStateGeneration == g_hleGxState.vtxStateGeneration) {
+        return;
+    }
     for (int fmt = 0; fmt < 8; ++fmt) {
         ApplyAuroraVtxAttrFmt(static_cast<GXVtxFmt>(fmt));
     }
@@ -1347,13 +1416,25 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
         if (arr.base == 0 || arr.stride == 0) { ok = false; continue; }
         const uint32_t count = maxIdx[attr] + 1u;
         const GXAttr gxAttr = static_cast<GXAttr>(attr);
-        const auto& fmt = g_hleGxState.vtxAttrFmt[vtxfmt][attr];
-        const uint32_t elemSize = GetIndexedAttrElementSizeBytes(gxAttr, fmt);
+        uint32_t elemSize = 0;
+        if (vtxfmtMixed) {
+            for (int f = 0; f < GX_MAX_VTXFMT; ++f) {
+                elemSize = std::max(elemSize, GetIndexedAttrElementSizeBytes(gxAttr, g_hleGxState.vtxAttrFmt[f][attr]));
+            }
+        } else {
+            elemSize = GetIndexedAttrElementSizeBytes(gxAttr, g_hleGxState.vtxAttrFmt[vtxfmt][attr]);
+        }
         if (elemSize == 0) {
             ok = false;
             continue;
         }
-        const uint32_t span = (count > 0) ? (static_cast<uint32_t>((count - 1u) * arr.stride) + elemSize) : 0u;
+        const uint64_t span64 =
+            (count > 0) ? (static_cast<uint64_t>(count - 1u) * static_cast<uint64_t>(arr.stride) + elemSize) : 0ull;
+        if (span64 == 0 || span64 > UINT32_MAX) {
+            ok = false;
+            continue;
+        }
+        const uint32_t span = static_cast<uint32_t>(span64);
         const bool needsPack = arr.stride > 0xffu;
         if (!Memory::Contains(arr.base, span)) {
             ok = false;
@@ -1376,7 +1457,9 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
             ok = false;
             continue;
         }
-        ApplyAuroraArrayIfChanged(gxAttr, packed.data(), static_cast<uint32_t>(packed.size()), static_cast<uint8_t>(elemSize));
+        // Scratch buffer pointer is reused across calls, so bypass pointer-equality caching.
+        GXSetArray(gxAttr, packed.data(), static_cast<uint32_t>(packed.size()), static_cast<uint8_t>(elemSize));
+        s_appliedArrays[attr].valid = false;
     }
     return ok;
 }
@@ -1391,11 +1474,16 @@ static bool ApplyAuroraIndexedXFArraysForDisplayList(const std::array<uint32_t, 
         }
         const auto& arr = g_hleGxState.vtxArray[attr];
         const uint32_t bytes = maxXfBytes[attr];
-        if (arr.base == 0 || arr.stride == 0 || bytes == 0) {
+        if (arr.base == 0 || arr.stride == 0 || arr.stride > 0xffu || bytes == 0) {
             ok = false;
             continue;
         }
-        const uint32_t span = maxXfIdx[attr] * arr.stride + bytes;
+        const uint64_t span64 = static_cast<uint64_t>(maxXfIdx[attr]) * static_cast<uint64_t>(arr.stride) + bytes;
+        if (span64 == 0 || span64 > UINT32_MAX) {
+            ok = false;
+            continue;
+        }
+        const uint32_t span = static_cast<uint32_t>(span64);
         if (!Memory::Contains(arr.base, span)) {
             ok = false;
             continue;
@@ -1481,9 +1569,16 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             SyncAppliedVtxStateFromHleReal();
             return;
         }
-        std::array<uint32_t, GX_VA_MAX_ATTR> maxIdx{}; std::array<bool, GX_VA_MAX_ATTR> sawIdx{};
-        std::array<uint32_t, GX_VA_MAX_ATTR> maxXfIdx{}; std::array<uint32_t, GX_VA_MAX_ATTR> maxXfBytes{};
-        std::array<bool, GX_VA_MAX_ATTR> sawXfIdx{};
+        std::array<uint32_t, GX_VA_MAX_ATTR> maxIdxStorage;
+        std::array<bool, GX_VA_MAX_ATTR> sawIdxStorage;
+        std::array<uint32_t, GX_VA_MAX_ATTR> maxXfIdxStorage;
+        std::array<uint32_t, GX_VA_MAX_ATTR> maxXfBytesStorage;
+        std::array<bool, GX_VA_MAX_ATTR> sawXfIdxStorage;
+        const std::array<uint32_t, GX_VA_MAX_ATTR>* maxIdxPtr = nullptr;
+        const std::array<bool, GX_VA_MAX_ATTR>* sawIdxPtr = nullptr;
+        const std::array<uint32_t, GX_VA_MAX_ATTR>* maxXfIdxPtr = nullptr;
+        const std::array<uint32_t, GX_VA_MAX_ATTR>* maxXfBytesPtr = nullptr;
+        const std::array<bool, GX_VA_MAX_ATTR>* sawXfIdxPtr = nullptr;
         GXVtxFmt dlVtxFmt = GX_MAX_VTXFMT; bool dlVtxFmtMixed = false;
         bool dlHasNestedDl = false;
         bool dlHasArrayStateWrites = false;
@@ -1500,11 +1595,11 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         if (cached != nullptr) {
             const auto& entry = cached->result;
             scanOk = entry.scanOk;
-            maxIdx = entry.maxIdx;
-            sawIdx = entry.sawIdx;
-            maxXfIdx = entry.maxXfIdx;
-            maxXfBytes = entry.maxXfBytes;
-            sawXfIdx = entry.sawXfIdx;
+            maxIdxPtr = &entry.maxIdx;
+            sawIdxPtr = &entry.sawIdx;
+            maxXfIdxPtr = &entry.maxXfIdx;
+            maxXfBytesPtr = &entry.maxXfBytes;
+            sawXfIdxPtr = &entry.sawXfIdx;
             dlVtxFmt = entry.dlVtxFmt;
             dlVtxFmtMixed = entry.dlVtxFmtMixed;
             dlHasNestedDl = entry.dlHasNestedDl;
@@ -1532,12 +1627,22 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
                 }
             }
         } else {
+            maxIdxStorage.fill(0);
+            sawIdxStorage.fill(false);
+            maxXfIdxStorage.fill(0);
+            maxXfBytesStorage.fill(0);
+            sawXfIdxStorage.fill(false);
+            maxIdxPtr = &maxIdxStorage;
+            sawIdxPtr = &sawIdxStorage;
+            maxXfIdxPtr = &maxXfIdxStorage;
+            maxXfBytesPtr = &maxXfBytesStorage;
+            sawXfIdxPtr = &sawXfIdxStorage;
             std::vector<DlCpWrite> cpWrites{};
             // The scan discovers the list's CP writes as it walks, so this path
             // cannot narrow the snapshot the way the cached one does.
             CaptureGxVertexState(stateBeforeScan);
             haveStateBeforeScan = true;
-            scanOk = ScanDisplayListMaxIndices(list, nbytes, maxIdx, sawIdx, maxXfIdx, maxXfBytes, sawXfIdx,
+            scanOk = ScanDisplayListMaxIndices(list, nbytes, maxIdxStorage, sawIdxStorage, maxXfIdxStorage, maxXfBytesStorage, sawXfIdxStorage,
                                                &dlVtxFmt, &dlVtxFmtMixed, &dlHasNestedDl,
                                                &dlHasArrayStateWrites, &dlHasCpWrites, &cpWrites);
             needsFlatten = dlHasNestedDl || dlHasArrayStateWrites || dlHasCpWrites;
@@ -1566,11 +1671,11 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
                 entry.listAddr = CanonicalizeGxMainRamAddress(listAddr);
                 entry.nbytes = nbytes;
                 entry.layoutHash = scanLayoutHash;
-                entry.maxIdx = maxIdx;
-                entry.sawIdx = sawIdx;
-                entry.maxXfIdx = maxXfIdx;
-                entry.maxXfBytes = maxXfBytes;
-                entry.sawXfIdx = sawXfIdx;
+                entry.maxIdx = maxIdxStorage;
+                entry.sawIdx = sawIdxStorage;
+                entry.maxXfIdx = maxXfIdxStorage;
+                entry.maxXfBytes = maxXfBytesStorage;
+                entry.sawXfIdx = sawXfIdxStorage;
                 entry.dlVtxFmt = dlVtxFmt;
                 entry.dlVtxFmtMixed = dlVtxFmtMixed;
                 entry.dlHasNestedDl = dlHasNestedDl;
@@ -1597,9 +1702,9 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
                 ApplyAuroraVtxDesc();
                 ApplyAuroraVtxAttrFmtForDisplayList(dlVtxFmt, dlVtxFmtMixed);
                 const bool flattenArraysOk =
-                    ApplyAuroraArraysForDisplayList(maxIdx, sawIdx, dlVtxFmt, dlVtxFmtMixed);
+                    ApplyAuroraArraysForDisplayList(*maxIdxPtr, *sawIdxPtr, dlVtxFmt, dlVtxFmtMixed);
                 const bool flattenXfOk =
-                    ApplyAuroraIndexedXFArraysForDisplayList(maxXfIdx, maxXfBytes, sawXfIdx);
+                    ApplyAuroraIndexedXFArraysForDisplayList(*maxXfIdxPtr, *maxXfBytesPtr, *sawXfIdxPtr);
                 flattenApplyOk = flattenArraysOk && flattenXfOk;
             }
             if (flattenApplyOk) {
@@ -1618,8 +1723,8 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             if (scanOk) {
                 ApplyAuroraVtxDesc();
                 ApplyAuroraVtxAttrFmtForDisplayList(dlVtxFmt, dlVtxFmtMixed);
-                arraysOk = ApplyAuroraArraysForDisplayList(maxIdx, sawIdx, dlVtxFmt, dlVtxFmtMixed);
-                xfOk = ApplyAuroraIndexedXFArraysForDisplayList(maxXfIdx, maxXfBytes, sawXfIdx);
+                arraysOk = ApplyAuroraArraysForDisplayList(*maxIdxPtr, *sawIdxPtr, dlVtxFmt, dlVtxFmtMixed);
+                xfOk = ApplyAuroraIndexedXFArraysForDisplayList(*maxXfIdxPtr, *maxXfBytesPtr, *sawXfIdxPtr);
                 applyOk = arraysOk && xfOk;
             }
             if (applyOk) {

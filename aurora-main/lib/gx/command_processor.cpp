@@ -1072,6 +1072,7 @@ static void handle_bp(u32 value, bool bigEndian) {
     const u32 fogFunc = bp_get(value, 3, 21);
     const u32 fogProj = bp_get(value, 1, 20);
     GXFogType fogType = static_cast<GXFogType>(fogFunc | (fogProj << 3));
+    const bool fogTypeChanged = g_gxState.fog.type != fogType;
     g_gxState.fog.type = fogType;
     // Decode C parameter (same partial float encoding as A)
     u32 c_mant = bp_get(value, 11, 0);
@@ -1079,7 +1080,11 @@ static void handle_bp(u32 value, bool bigEndian) {
     u32 c_sign = bp_get(value, 1, 19);
     u32 c_bits = (c_sign << 31) | (c_exp << 23) | (c_mant << 12);
     std::memcpy(&g_gxState.fog.c, &c_bits, sizeof(g_gxState.fog.c));
-    mark_pipeline_state_dirty();
+    if (fogTypeChanged) {
+      mark_pipeline_state_dirty();
+    } else {
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1452,14 +1457,22 @@ static void handle_cp(u8 addr, u32 value, bool bigEndian) {
   // Matrix index A (0x30)
   case 0x30: {
     g_gxState.currentPnMtx = bp_get(value, 6, 0) / 3;
+    bool texMtxChanged = false;
     for (u32 i = 0; i < 4 && i < MaxTexCoord; i++) {
       auto texMtx = static_cast<GXTexMtx>(bp_get(value, 6, 6 + i * 6));
       assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
-      g_gxState.tcgs[i].mtx = texMtx;
+      if (g_gxState.tcgs[i].mtx != texMtx) {
+        g_gxState.tcgs[i].mtx = texMtx;
+        texMtxChanged = true;
+      }
     }
     // Same matrix indices as XF 0x18, written from a different bank.
     g_gxState.invalidateXfReg(0x18);
-    mark_pipeline_state_dirty();
+    if (texMtxChanged) {
+      mark_pipeline_state_dirty();
+    } else {
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1608,8 +1621,9 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
         // XF vertex specs (numColors, numNormals, numTexCoords) - informational
         break;
       case 0x09:
-        // numChans
+        // numChans (also written via BP 0x00 genMode)
         g_gxState.numChans = val;
+        g_gxState.bpRegCache[0x00] |= 0xFF000000u;
         g_gxState.stateDirty = true;
         break;
       case 0x0A:
@@ -1676,20 +1690,39 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
       case 0x18: {
         // Matrix index A: PnMtx + TexCoord0-3 matrix indices
         g_gxState.currentPnMtx = bp_get(val, 6, 0) / 3;
+        bool texMtxChanged = false;
         for (u32 i = 0; i < 4 && i < MaxTexCoord; i++) {
           auto texMtx = static_cast<GXTexMtx>(bp_get(val, 6, 6 + i * 6));
           assert(texMtx >= 0 && texMtx <= GXTexMtx::GX_IDENTITY);
-          g_gxState.tcgs[i].mtx = texMtx;
+          if (g_gxState.tcgs[i].mtx != texMtx) {
+            g_gxState.tcgs[i].mtx = texMtx;
+            texMtxChanged = true;
+          }
         }
-        mark_pipeline_state_dirty();
+        s_cpRegisterCacheValid[0x30] = false;
+        if (texMtxChanged) {
+          mark_pipeline_state_dirty();
+        } else {
+          g_gxState.stateDirty = true;
+        }
         break;
       }
       case 0x19: {
         // Matrix index B: TexCoord4-7 matrix indices
+        bool texMtxChanged = false;
         for (u32 i = 0; i < 4 && (i + 4) < MaxTexCoord; i++) {
-          g_gxState.tcgs[i + 4].mtx = static_cast<GXTexMtx>(bp_get(val, 6, i * 6));
+          auto texMtx = static_cast<GXTexMtx>(bp_get(val, 6, i * 6));
+          if (g_gxState.tcgs[i + 4].mtx != texMtx) {
+            g_gxState.tcgs[i + 4].mtx = texMtx;
+            texMtxChanged = true;
+          }
         }
-        mark_pipeline_state_dirty();
+        s_cpRegisterCacheValid[0x40] = false;
+        if (texMtxChanged) {
+          mark_pipeline_state_dirty();
+        } else {
+          g_gxState.stateDirty = true;
+        }
         break;
       }
       case 0x1A:
@@ -1722,8 +1755,9 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
         break;
       }
       case 0x3F:
-        // numTexGens
+        // numTexGens (also written via BP 0x00 genMode)
         g_gxState.numTexGens = val;
+        g_gxState.bpRegCache[0x00] |= 0xFF000000u;
         mark_pipeline_state_dirty();
         break;
       default:
@@ -2232,7 +2266,8 @@ static void kartpad_audit_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* ve
            pipeline.shaderInfo.matrixLayout.nrmCount, pipeline.shaderInfo.matrixLayout.absolutePosRegion);
 }
 
-static bool admit_draw(GXPrimitive prim, GXVtxFmt fmt, u16 count, uint32_t vertexBytes, bool merged = false) {
+static bool admit_draw(GXPrimitive prim, GXVtxFmt fmt, u16 count, uint32_t vertexBytes, bool merged = false,
+                       bool skipIndexedStorage = false) {
   const auto& indexTemplate = cached_index_template(prim, count);
   gfx::StagingSizes demand{vertexBytes, 0, indexTemplate.indices.size() * sizeof(u16), 0};
   if (merged) return gfx::staging_has_space(demand);
@@ -2240,10 +2275,13 @@ static bool admit_draw(GXPrimitive prim, GXVtxFmt fmt, u16 count, uint32_t verte
   demand[1] = gfx::staging_uniform_bytes(info.uniformSize);
   if (frame_interpolation_identity_needed() && frame_interpolation_replay_safe())
     demand[1] *= 1 + MaxInterpolatedFrames;
-  for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
-    if ((g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) &&
-        g_gxState.arrays[i].cachedRange.size == 0)
-      demand[3] += gfx::staging_storage_bytes(g_gxState.arrays[i].size);
+  if (!skipIndexedStorage) {
+    for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+      if ((g_gxState.vtxDesc[i] == GX_INDEX8 || g_gxState.vtxDesc[i] == GX_INDEX16) &&
+          g_gxState.arrays[i].cachedRange.size == 0 &&
+          g_gxState.arrays[i].data != nullptr && g_gxState.arrays[i].size > 0)
+        demand[3] += gfx::staging_storage_bytes(g_gxState.arrays[i].size);
+    }
   }
   return gfx::staging_has_space(demand);
 }
@@ -2294,12 +2332,13 @@ bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, ui
   const uint32_t admitBytes = uploadBytes + (repack ? 3u : 0u);
 
   // This entry point bypasses process(), so it owns the renderer lock itself.
+  const bool skipIndexedStorage = repack && !gfx::kartpad_selfcheck::wanted();
   std::unique_lock gpuLock(aurora::renderer_gpu_mutex());
-  if (!admit_draw(prim, fmt, vtxCount, admitBytes)) {
+  if (!admit_draw(prim, fmt, vtxCount, admitBytes, false, skipIndexedStorage)) {
     gpuLock.unlock();
     gfx::split_staging_batch();
     gpuLock.lock();
-    if (!admit_draw(prim, fmt, vtxCount, admitBytes))
+    if (!admit_draw(prim, fmt, vtxCount, admitBytes, false, skipIndexedStorage))
       throw gfx::StagingCapacityError("Raw draw does not fit after capacity submission");
   }
   kartpad_audit_draw(prim, fmt, vertices, vtxCount, vtxSize, vertexBytes);
@@ -2379,7 +2418,8 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
     uploadBytes = static_cast<u32>(packed.size());
   }
   // Aligning the repacked start can add up to 3 bytes of padding.
-  if (!admit_draw(prim, fmt, vtxCount, uploadBytes + (repack ? 3u : 0u), mergeTarget != nullptr))
+  if (!admit_draw(prim, fmt, vtxCount, uploadBytes + (repack ? 3u : 0u), mergeTarget != nullptr,
+                  repack && !gfx::kartpad_selfcheck::wanted()))
     throw gfx::StagingBatchFull{};
   kartpad_audit_draw(prim, fmt, vertices, vtxCount, vtxSize, totalVtxBytes);
   gfx::Range vertRange =
@@ -2417,6 +2457,127 @@ static bool handle_draw(u8 cmd, const u8* data, u32& pos, u32 size, bool bigEndi
                        interpolationIdentityActive ? draw_geometry_signature(fmt, vertices, vtxCount, vtxSize) : 0,
                        interpolationIdentityActive, vertices, vtxSize, repack);
   return true;
+}
+
+// Compute CPU clip-space bounds for the checked skinned draw so a zero-pixel self-check
+// log tells us whether the body should have landed on screen (#104/#301).
+static gfx::kartpad_selfcheck::CpuBounds kartpad_selfcheck_cpu_bounds(
+    GXVtxFmt fmt, const u8* rawVertices, u16 vtxCount, u32 vtxSize) noexcept {
+  gfx::kartpad_selfcheck::CpuBounds out{};
+  if (rawVertices == nullptr || vtxCount == 0 || vtxSize == 0) return out;
+  out.firstPnMtx = static_cast<u8>((rawVertices[0] & 63u) / 3u);
+  if (out.firstPnMtx >= MaxPnMtx) out.firstPnMtx = 0;
+
+  // Locate GX_VA_POS offset inside rawVertices (attributes precede GX_VA_POS in enum order).
+  u32 posOffset = 0;
+  for (int a = GX_VA_PNMTXIDX; a < GX_VA_POS; ++a) {
+    const auto t = g_gxState.vtxDesc[a];
+    if (t == GX_DIRECT) posOffset += 1;
+    else if (t == GX_INDEX8) posOffset += 1;
+    else if (t == GX_INDEX16) posOffset += 2;
+  }
+  const auto posAttrType = g_gxState.vtxDesc[GX_VA_POS];
+  const auto& posFmt = g_gxState.vtxFmts[fmt].attrs[GX_VA_POS];
+  const auto& posArray = g_gxState.arrays[GX_VA_POS];
+  const float scale = 1.0f / static_cast<float>(1u << posFmt.frac);
+  const auto& vp = g_gxState.renderViewport;
+  const bool flip = (vp.znear <= vp.zfar) == UseReversedZ;
+  Mat4x4<float> proj = g_gxState.proj;
+  for (size_t i = 0; i < 4; ++i) {
+    proj.m2.m[i] = flip ? -proj.m2.m[i] : (proj.m2.m[i] + proj.m3.m[i]);
+  }
+  const auto read_comp = [](const u8* ptr, GXCompType type, bool bigEndian) -> float {
+    switch (type) {
+    case GX_F32: {
+      u32 bits = 0;
+      std::memcpy(&bits, ptr, 4);
+      if (bigEndian) bits = __builtin_bswap32(bits);
+      float f = 0.f;
+      std::memcpy(&f, &bits, 4);
+      return f;
+    }
+    case GX_S16: {
+      u16 raw = 0;
+      std::memcpy(&raw, ptr, 2);
+      if (bigEndian) raw = __builtin_bswap16(raw);
+      return static_cast<float>(static_cast<int16_t>(raw));
+    }
+    case GX_U16: {
+      u16 raw = 0;
+      std::memcpy(&raw, ptr, 2);
+      if (bigEndian) raw = __builtin_bswap16(raw);
+      return static_cast<float>(raw);
+    }
+    case GX_S8: return static_cast<float>(static_cast<int8_t>(*ptr));
+    case GX_U8: return static_cast<float>(*ptr);
+    default: return 0.f;
+    }
+  };
+  const u32 compBytes = posFmt.type == GX_F32 ? 4u : (posFmt.type == GX_S16 || posFmt.type == GX_U16) ? 2u : 1u;
+  const u32 compCount = posFmt.cnt == GX_POS_XYZ ? 3u : 2u;
+  const u32 step = std::max<u32>(1u, vtxCount / 128u);
+  bool anyValid = false;
+  for (u32 i = 0; i < vtxCount; i += step) {
+    const u8* v = rawVertices + size_t(i) * vtxSize;
+    const u32 pnIdx = std::min<u32>((v[0] & 63u) / 3u, MaxPnMtx - 1u);
+    const u8* src = nullptr;
+    bool srcBE = true;
+    if (posAttrType == GX_DIRECT) {
+      if (posOffset + compBytes * compCount > vtxSize) continue;
+      src = v + posOffset;
+      srcBE = true;
+    } else if (posAttrType == GX_INDEX8 || posAttrType == GX_INDEX16) {
+      if (posArray.data == nullptr || posArray.stride == 0) continue;
+      const u32 idxBytes = posAttrType == GX_INDEX16 ? 2u : 1u;
+      if (posOffset + idxBytes > vtxSize) continue;
+      const u32 idx = posAttrType == GX_INDEX16
+                          ? static_cast<u32>((u16(v[posOffset]) << 8) | v[posOffset + 1])
+                          : static_cast<u32>(v[posOffset]);
+      const size_t arrOff = size_t(idx) * posArray.stride;
+      if (arrOff + compBytes * compCount > posArray.size) continue;
+      src = static_cast<const u8*>(posArray.data) + arrOff;
+      srcBE = !posArray.le;
+    } else {
+      continue;
+    }
+    ++out.sampled;
+    const float px = read_comp(src, posFmt.type, srcBE) * (posFmt.type == GX_F32 ? 1.f : scale);
+    const float py = read_comp(src + compBytes, posFmt.type, srcBE) * (posFmt.type == GX_F32 ? 1.f : scale);
+    const float pz = compCount == 3
+                         ? read_comp(src + compBytes * 2, posFmt.type, srcBE) * (posFmt.type == GX_F32 ? 1.f : scale)
+                         : 0.f;
+    const auto& m = g_gxState.pnMtx[pnIdx].pos;
+    const float mx = m.m0.m[0] * px + m.m0.m[1] * py + m.m0.m[2] * pz + m.m0.m[3];
+    const float my = m.m1.m[0] * px + m.m1.m[1] * py + m.m1.m[2] * pz + m.m1.m[3];
+    const float mz = m.m2.m[0] * px + m.m2.m[1] * py + m.m2.m[2] * pz + m.m2.m[3];
+    const float cx = proj.m0.m[0] * mx + proj.m0.m[1] * my + proj.m0.m[2] * mz + proj.m0.m[3];
+    const float cy = proj.m1.m[0] * mx + proj.m1.m[1] * my + proj.m1.m[2] * mz + proj.m1.m[3];
+    const float cz = proj.m2.m[0] * mx + proj.m2.m[1] * my + proj.m2.m[2] * mz + proj.m2.m[3];
+    const float cw = proj.m3.m[0] * mx + proj.m3.m[1] * my + proj.m3.m[2] * mz + proj.m3.m[3];
+    if (!std::isfinite(cw) || std::fabs(cw) < 1e-6f) continue;
+    const float nx = cx / cw;
+    const float ny = cy / cw;
+    const float nz = cz / cw;
+    if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) continue;
+    ++out.valid;
+    if (cw > 0.f && nx >= -1.f && nx <= 1.f && ny >= -1.f && ny <= 1.f && nz >= 0.f && nz <= 1.f) {
+      ++out.inFrustum;
+    }
+    if (!anyValid) {
+      out.minX = out.maxX = nx;
+      out.minY = out.maxY = ny;
+      out.minZ = out.maxZ = nz;
+      anyValid = true;
+    } else {
+      out.minX = std::min(out.minX, nx);
+      out.maxX = std::max(out.maxX, nx);
+      out.minY = std::min(out.minY, ny);
+      out.maxY = std::max(out.maxY, ny);
+      out.minZ = std::min(out.minZ, nz);
+      out.maxZ = std::max(out.maxZ, nz);
+    }
+  }
+  return out;
 }
 
 // Draw self-check: the same skinned draw again with the other vertex layout (CPU repack versus
@@ -2461,9 +2622,75 @@ static void kartpad_selfcheck_twin(const DrawData& main, GXPrimitive prim, GXVtx
   }
   const ShaderInfo constantInfo = withConstant ? build_shader_info(constantConfig.shaderConfig) : ShaderInfo{};
 
-  gfx::StagingSizes demand{twinVertices.size() + 3,
+  const auto cpuBounds = kartpad_selfcheck_cpu_bounds(fmt, rawVertices, vtxCount, vtxSize);
+
+  // Optional 3-pass geometry isolation diagnostic (only built after a prior attempt drew 0 px):
+  // (1) culling off + depth always, (2) all vertices forced to first bone matrix, (3) compacted
+  // single-matrix uniform block without per-vertex PNMTXIDX (#104/#301 on Snapdragon 512.762+).
+  const bool wantDiag = gfx::kartpad_selfcheck::need_geometry_diag() && vtxSize > 1;
+  PipelineConfig noCullConfig{};
+  ShaderInfo noCullInfo{};
+  PipelineConfig firstBoneConfig{};
+  ShaderInfo firstBoneInfo{};
+  std::vector<u8> firstBoneVertices;
+  PipelineConfig smallUboConfig{};
+  ShaderInfo smallUboInfo{};
+  std::vector<u8> smallUboVertices;
+  bool withDiag = false;
+  if (wantDiag) {
+    populate_kartpad_pipeline_config(noCullConfig, prim, fmt);
+    if (mainRepacked) {
+      noCullConfig.shaderConfig.vtxStride = kartpad_repack::repacked_layout(noCullConfig.shaderConfig.attrs);
+    }
+    noCullConfig.cullMode = GX_CULL_NONE;
+    noCullConfig.depthCompare = false;
+    noCullConfig.depthFunc = GX_ALWAYS;
+    noCullConfig.depthUpdate = false;
+    noCullInfo = build_shader_info(noCullConfig.shaderConfig);
+
+    firstBoneConfig = noCullConfig;
+    firstBoneInfo = noCullInfo;
+    std::vector<u8> forcedRaw(rawVertices, rawVertices + static_cast<size_t>(vtxCount) * vtxSize);
+    const u8 boneByte = static_cast<u8>(cpuBounds.firstPnMtx * 3u);
+    for (u16 i = 0; i < vtxCount; ++i) {
+      forcedRaw[size_t(i) * vtxSize] = boneByte;
+    }
+    firstBoneVertices = mainRepacked ? kartpad_repack::repack(fmt, forcedRaw.data(), vtxCount, vtxSize)
+                                     : std::move(forcedRaw);
+
+    populate_kartpad_pipeline_config(smallUboConfig, prim, fmt);
+    smallUboConfig.shaderConfig.attrs[GX_VA_PNMTXIDX] = {};
+    smallUboConfig.shaderConfig.vtxStride = static_cast<u8>(vtxSize - 1u);
+    for (int a = GX_VA_PNMTXIDX + 1; a < MaxVtxAttr; ++a) {
+      if (smallUboConfig.shaderConfig.attrs[a].attrType != GX_NONE &&
+          smallUboConfig.shaderConfig.attrs[a].offset > 0) {
+        --smallUboConfig.shaderConfig.attrs[a].offset;
+      }
+    }
+    smallUboConfig.shaderConfig.kartpadConstantPnMtx = 0;
+    smallUboConfig.cullMode = GX_CULL_NONE;
+    smallUboConfig.depthCompare = false;
+    smallUboConfig.depthFunc = GX_ALWAYS;
+    smallUboConfig.depthUpdate = false;
+    smallUboInfo = build_shader_info(smallUboConfig.shaderConfig);
+    smallUboVertices.resize(size_t(vtxCount) * (vtxSize - 1u));
+    for (u16 i = 0; i < vtxCount; ++i) {
+      std::memcpy(smallUboVertices.data() + size_t(i) * (vtxSize - 1u),
+                  rawVertices + size_t(i) * vtxSize + 1u, vtxSize - 1u);
+    }
+    withDiag = !firstBoneVertices.empty() && !smallUboVertices.empty();
+  }
+
+  const size_t extraVertBytes = withDiag ? (firstBoneVertices.size() + 3 + smallUboVertices.size() + 3) : 0;
+  const size_t extraUniformBytes = withDiag
+                                       ? (gfx::staging_uniform_bytes(noCullInfo.uniformSize) +
+                                          gfx::staging_uniform_bytes(firstBoneInfo.uniformSize) +
+                                          gfx::staging_uniform_bytes(smallUboInfo.uniformSize))
+                                       : 0;
+  gfx::StagingSizes demand{twinVertices.size() + 3 + extraVertBytes,
                            gfx::staging_uniform_bytes(info.uniformSize) +
-                               (withConstant ? gfx::staging_uniform_bytes(constantInfo.uniformSize) : 0),
+                               (withConstant ? gfx::staging_uniform_bytes(constantInfo.uniformSize) : 0) +
+                               extraUniformBytes,
                            0, 0};
   if (!gfx::staging_has_space(demand)) {
     gfx::kartpad_selfcheck::skipped("staging_full");
@@ -2471,13 +2698,15 @@ static void kartpad_selfcheck_twin(const DrawData& main, GXPrimitive prim, GXVtx
   }
   const gfx::Range twinRange = mainRepacked ? gfx::push_verts(twinVertices.data(), twinVertices.size())
                                             : gfx::push_verts_aligned(twinVertices.data(), twinVertices.size(), 4);
+  const u32 effectiveDrawDstAlpha =
+      (g_gxState.alphaUpdate && render_target_has_alpha(g_gxState.pixelFmt)) ? g_gxState.dstAlpha : UINT32_MAX;
   DrawData twin = main;
   twin.pipeline = gfx::pipeline_ref(config);
   twin.vertRange = twinRange;
   twin.uniformRange = build_uniform(info, twinRange.offset, ranges, {}, false, 0).current;
   twin.interpolatedUniformRanges = {};
   twin.bindGroups = build_bind_groups(info);
-  twin.dstAlpha = config.dstAlpha;
+  twin.dstAlpha = config.dstAlpha != UINT32_MAX ? effectiveDrawDstAlpha : UINT32_MAX;
   twin.diagnosticOriginalPipeline = 0;
   DrawData constant = main;
   if (withConstant) {
@@ -2485,11 +2714,47 @@ static void kartpad_selfcheck_twin(const DrawData& main, GXPrimitive prim, GXVtx
     constant.uniformRange = build_uniform(constantInfo, main.vertRange.offset, ranges, {}, false, 0).current;
     constant.interpolatedUniformRanges = {};
     constant.bindGroups = build_bind_groups(constantInfo);
-    constant.dstAlpha = constantConfig.dstAlpha;
+    constant.dstAlpha = constantConfig.dstAlpha != UINT32_MAX ? effectiveDrawDstAlpha : UINT32_MAX;
     constant.diagnosticOriginalPipeline = 0;
   }
+  DrawData diagNoCull = main;
+  DrawData diagFirstBone = main;
+  DrawData diagSmallUbo = main;
+  if (withDiag) {
+    diagNoCull.pipeline = gfx::pipeline_ref(noCullConfig);
+    diagNoCull.uniformRange = build_uniform(noCullInfo, main.vertRange.offset, ranges, {}, false, 0).current;
+    diagNoCull.interpolatedUniformRanges = {};
+    diagNoCull.bindGroups = build_bind_groups(noCullInfo);
+    diagNoCull.dstAlpha = noCullConfig.dstAlpha != UINT32_MAX ? effectiveDrawDstAlpha : UINT32_MAX;
+    diagNoCull.diagnosticOriginalPipeline = 0;
+
+    const gfx::Range firstBoneRange =
+        mainRepacked ? gfx::push_verts_aligned(firstBoneVertices.data(), firstBoneVertices.size(), 4)
+                     : gfx::push_verts(firstBoneVertices.data(), firstBoneVertices.size());
+    diagFirstBone.pipeline = gfx::pipeline_ref(firstBoneConfig);
+    diagFirstBone.vertRange = firstBoneRange;
+    diagFirstBone.uniformRange = build_uniform(firstBoneInfo, firstBoneRange.offset, ranges, {}, false, 0).current;
+    diagFirstBone.interpolatedUniformRanges = {};
+    diagFirstBone.bindGroups = build_bind_groups(firstBoneInfo);
+    diagFirstBone.dstAlpha = firstBoneConfig.dstAlpha != UINT32_MAX ? effectiveDrawDstAlpha : UINT32_MAX;
+    diagFirstBone.diagnosticOriginalPipeline = 0;
+
+    const gfx::Range smallUboRange = gfx::push_verts(smallUboVertices.data(), smallUboVertices.size());
+    const u32 savedPnMtx = g_gxState.currentPnMtx;
+    g_gxState.currentPnMtx = cpuBounds.firstPnMtx;
+    diagSmallUbo.pipeline = gfx::pipeline_ref(smallUboConfig);
+    diagSmallUbo.vertRange = smallUboRange;
+    diagSmallUbo.uniformRange = build_uniform(smallUboInfo, smallUboRange.offset, ranges, {}, false, 0).current;
+    g_gxState.currentPnMtx = savedPnMtx;
+    diagSmallUbo.interpolatedUniformRanges = {};
+    diagSmallUbo.bindGroups = build_bind_groups(smallUboInfo);
+    diagSmallUbo.dstAlpha = smallUboConfig.dstAlpha != UINT32_MAX ? effectiveDrawDstAlpha : UINT32_MAX;
+    diagSmallUbo.diagnosticOriginalPipeline = 0;
+  }
   // Records the copies and ends this frame's merging after the main draw (the marker follows it).
-  gfx::kartpad_selfcheck::record(main, twin, withConstant ? &constant : nullptr, mainRepacked, vtxCount);
+  gfx::kartpad_selfcheck::record(main, twin, withConstant ? &constant : nullptr, mainRepacked, vtxCount,
+                                 withDiag ? &diagNoCull : nullptr, withDiag ? &diagFirstBone : nullptr,
+                                 withDiag ? &diagSmallUbo : nullptr, &cpuBounds);
 }
 
 static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
@@ -2512,17 +2777,19 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
 
   // Build pipeline, bind groups, and push draw command
   BindGroupRanges ranges{};
-  for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
-    if (g_gxState.vtxDesc[i] != GX_INDEX8 && g_gxState.vtxDesc[i] != GX_INDEX16) {
-      continue;
-    }
-    auto& array = g_gxState.arrays[i];
-    if (array.cachedRange.size > 0) {
-      ranges.vaRanges[i - GX_VA_POS] = array.cachedRange;
-    } else {
-      const auto range = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
-      ranges.vaRanges[i - GX_VA_POS] = range;
-      array.cachedRange = range;
+  if (!(repacked && !gfx::kartpad_selfcheck::wanted())) {
+    for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
+      if (g_gxState.vtxDesc[i] != GX_INDEX8 && g_gxState.vtxDesc[i] != GX_INDEX16) {
+        continue;
+      }
+      auto& array = g_gxState.arrays[i];
+      if (array.cachedRange.size > 0) {
+        ranges.vaRanges[i - GX_VA_POS] = array.cachedRange;
+      } else if (array.data != nullptr && array.size > 0) {
+        const auto range = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+        ranges.vaRanges[i - GX_VA_POS] = range;
+        array.cachedRange = range;
+      }
     }
   }
 
@@ -2576,6 +2843,10 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
   } else if (prim == GX_POINTS) {
     instanceCount = vtxCount;
   }
+  const u32 drawDstAlpha =
+      (pipelineState.dstAlpha != UINT32_MAX && g_gxState.alphaUpdate && render_target_has_alpha(g_gxState.pixelFmt))
+          ? g_gxState.dstAlpha
+          : UINT32_MAX;
   const DrawData draw{
       .pipeline = pipeline,
       .vertRange = vertRange,
@@ -2587,7 +2858,7 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount,
       .instanceCount = instanceCount,
       .expandedPrimitive = prim == GX_LINES || prim == GX_LINESTRIP || prim == GX_POINTS,
       .bindGroups = bindGroups,
-      .dstAlpha = pipelineState.dstAlpha,
+      .dstAlpha = drawDstAlpha,
       .diagnosticOriginalPipeline = kartpad_pnmtx_target(pipelineState.originalConfigHash)
                                        ? pipelineState.originalConfigHash : 0,
   };
@@ -2667,12 +2938,17 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
     auto& array = g_gxState.arrays[attrIdx];
     const auto newData = reinterpret_cast<void*>(arrayAddr);
     if (array.data != newData || array.size != arraySize || array.le != le) {
+      const bool leChanged = array.le != le;
       array.data = newData;
       array.size = arraySize;
       array.le = le;
       // Only drop the cached upload when the backing array actually changes.
       array.cachedRange = {};
-      mark_pipeline_state_dirty();
+      if (leChanged) {
+        mark_pipeline_state_dirty();
+      } else {
+        g_gxState.stateDirty = true;
+      }
     }
   } else if (subCmd == GX_LOAD_AURORA_TEXOBJ) {
     CHECK(pos + 34 <= size, "GX_LOAD_AURORA_TEXOBJ read overrun");

@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -66,6 +67,12 @@ static AuroraSampler g_Resampler = SAMPLER_BILINEAR;
 static wgpu::BindGroupLayout g_ResampleBindGroupLayout;
 static wgpu::RenderPipeline g_ResamplePipeline;
 static wgpu::Buffer g_ResampleUniformBuffer;
+static wgpu::BindGroup g_ResampleBindGroup;
+static uint32_t g_ResampleLastMode = UINT32_MAX;
+static uint32_t g_ResampleLastWidth = 0;
+static uint32_t g_ResampleLastHeight = 0;
+static WGPUTextureView g_ResampleLastSourceView = nullptr;
+static WGPUSampler g_ResampleLastSourceSampler = nullptr;
 static TextureWithSampler g_resampledFrameBuffer;
 
 static wgpu::Adapter g_adapter;
@@ -718,40 +725,62 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
                                                   const TextureWithSampler& source) {
   const uint32_t width = viewport_extent(viewport.width);
   const uint32_t height = viewport_extent(viewport.height);
+  if (g_Resampler != SAMPLER_AREA || (source.size.width == width && source.size.height == height)) {
+    if (g_resampledFrameBuffer.texture) {
+      g_resampledFrameBuffer = {};
+    }
+    if (g_ResampleBindGroup) {
+      g_ResampleBindGroup = {};
+      g_ResampleLastSourceView = nullptr;
+      g_ResampleLastSourceSampler = nullptr;
+    }
+    return source;
+  }
   if (!g_resampledFrameBuffer.view || g_resampledFrameBuffer.size.width != width ||
       g_resampledFrameBuffer.size.height != height || g_resampledFrameBuffer.format != source.format) {
     g_resampledFrameBuffer = create_render_texture(width, height, false);
   }
 
-  const ResampleUniformBlock uniform{
-      .samplerMode = sampler_mode(g_Resampler),
-      .frameWidth = static_cast<float>(width),
-      .frameHeight = static_cast<float>(height),
-  };
-  AURORA_ASSERT(gfx::render_worker::is_worker_thread(), "Present resample queue write must run on the render worker");
-  g_queue.WriteBuffer(g_ResampleUniformBuffer, 0, &uniform, sizeof(uniform));
+  const uint32_t mode = sampler_mode(g_Resampler);
+  if (mode != g_ResampleLastMode || width != g_ResampleLastWidth || height != g_ResampleLastHeight) {
+    const ResampleUniformBlock uniform{
+        .samplerMode = mode,
+        .frameWidth = static_cast<float>(width),
+        .frameHeight = static_cast<float>(height),
+    };
+    AURORA_ASSERT(gfx::render_worker::is_worker_thread(), "Present resample queue write must run on the render worker");
+    g_queue.WriteBuffer(g_ResampleUniformBuffer, 0, &uniform, sizeof(uniform));
+    g_ResampleLastMode = mode;
+    g_ResampleLastWidth = width;
+    g_ResampleLastHeight = height;
+  }
 
-  const std::array bindGroupEntries{
-      wgpu::BindGroupEntry{
-          .binding = 0,
-          .buffer = g_ResampleUniformBuffer,
-          .size = AURORA_ALIGN(sizeof(ResampleUniformBlock), 16),
-      },
-      wgpu::BindGroupEntry{
-          .binding = 1,
-          .sampler = source.sampler,
-      },
-      wgpu::BindGroupEntry{
-          .binding = 2,
-          .textureView = source.view,
-      },
-  };
-  const wgpu::BindGroupDescriptor bindGroupDescriptor{
-      .layout = g_ResampleBindGroupLayout,
-      .entryCount = bindGroupEntries.size(),
-      .entries = bindGroupEntries.data(),
-  };
-  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+  if (!g_ResampleBindGroup || g_ResampleLastSourceView != source.view.Get() ||
+      g_ResampleLastSourceSampler != source.sampler.Get()) {
+    const std::array bindGroupEntries{
+        wgpu::BindGroupEntry{
+            .binding = 0,
+            .buffer = g_ResampleUniformBuffer,
+            .size = AURORA_ALIGN(sizeof(ResampleUniformBlock), 16),
+        },
+        wgpu::BindGroupEntry{
+            .binding = 1,
+            .sampler = source.sampler,
+        },
+        wgpu::BindGroupEntry{
+            .binding = 2,
+            .textureView = source.view,
+        },
+    };
+    const wgpu::BindGroupDescriptor bindGroupDescriptor{
+        .layout = g_ResampleBindGroupLayout,
+        .entryCount = bindGroupEntries.size(),
+        .entries = bindGroupEntries.data(),
+    };
+    g_ResampleBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+    g_ResampleLastSourceView = source.view.Get();
+    g_ResampleLastSourceSampler = source.sampler.Get();
+  }
 
   const std::array attachments{
       wgpu::RenderPassColorAttachment{
@@ -768,7 +797,7 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
   };
   const auto pass = encoder.BeginRenderPass(&renderPassDescriptor);
   pass.SetPipeline(g_ResamplePipeline);
-  pass.SetBindGroup(0, bindGroup, 0, nullptr);
+  pass.SetBindGroup(0, g_ResampleBindGroup, 0, nullptr);
   pass.SetViewport(0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f);
   pass.Draw(3);
   pass.End();
@@ -798,8 +827,12 @@ static wgpu::BackendType to_wgpu_backend(AuroraBackend backend) {
 }
 
 static uint32_t g_maxTextureDimension2D = 0;
+std::atomic_bool g_surfaceActive{false};
+static std::atomic_bool g_deviceLost{false};
+static std::mutex g_deviceLifecycleMutex;
 
 static bool release_surface_locked() noexcept {
+  g_surfaceActive.store(false, std::memory_order_release);
   if (!g_surface) {
     return false;
   }
@@ -860,11 +893,17 @@ static bool create_surface() {
     wait_surface_retired();
   }
   window::SurfaceLock surfaceLock;
+  if (!window::is_presentable()) {
+    g_surfaceActive.store(false, std::memory_order_release);
+    return false;
+  }
   g_surface = create_window_surface(g_instance, window, "Surface");
   if (!g_surface) {
+    g_surfaceActive.store(false, std::memory_order_release);
     Log.error("Failed to create surface");
     return false;
   }
+  g_surfaceActive.store(true, std::memory_order_release);
 #if defined(__ANDROID__)
   request_android_frame_rate(window);
 #endif
@@ -872,6 +911,14 @@ static bool create_surface() {
 }
 
 bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+  {
+    std::lock_guard lock(g_deviceLifecycleMutex);
+    g_queue = {};
+    g_device = {};
+  }
+  g_adapter = {};
+  g_deviceLost.store(false, std::memory_order_release);
+  g_backendType = wgpu::BackendType::Undefined;
 #ifdef __ANDROID__
   if (auroraBackend == BACKEND_NULL) {
     Log.error("Null cannot present a mobile game; no rendering backend was selected");
@@ -935,6 +982,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   // classic layer: Dawn reads uniform buffers directly instead of rebuilding each value from words.
   // Off unless the player turns it on; if the adapter can't be created that way, the default is used.
   const auto requestAdapter = [&](const wgpu::ChainedStruct* toggles) -> bool {
+    g_adapter = {};
     const wgpu::RequestAdapterOptions options{
         .nextInChain = toggles,
         .featureLevel = wgpu::FeatureLevel::Compatibility,
@@ -1090,11 +1138,13 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     g_dualSourceBlendingSupported = false;
     wgpu::SupportedFeatures supportedFeatures;
     g_adapter.GetFeatures(&supportedFeatures);
+    bool implicitDeviceSyncSupported = false;
     for (size_t i = 0; i < supportedFeatures.featureCount; ++i) {
       const auto feature = supportedFeatures.features[i];
       if (feature == wgpu::FeatureName::CoreFeaturesAndLimits || feature == wgpu::FeatureName::TextureCompressionBC ||
           feature == wgpu::FeatureName::TextureCompressionASTC ||
-          feature == wgpu::FeatureName::TextureComponentSwizzle || feature == wgpu::FeatureName::DualSourceBlending) {
+          feature == wgpu::FeatureName::TextureComponentSwizzle || feature == wgpu::FeatureName::DualSourceBlending ||
+          feature == wgpu::FeatureName::ImplicitDeviceSynchronization) {
         if (feature == wgpu::FeatureName::CoreFeaturesAndLimits) {
           g_hasCoreFeatures = true;
         } else if (feature == wgpu::FeatureName::TextureCompressionBC) {
@@ -1105,6 +1155,8 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
           g_textureComponentSwizzleSupported = true;
         } else if (feature == wgpu::FeatureName::DualSourceBlending) {
           g_dualSourceBlendingSupported = true;
+        } else if (feature == wgpu::FeatureName::ImplicitDeviceSynchronization) {
+          implicitDeviceSyncSupported = true;
         }
         requiredFeatures.push_back(feature);
       }
@@ -1113,6 +1165,9 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         requiredFeatures.push_back(feature);
       }
 #endif
+    }
+    if (!implicitDeviceSyncSupported) {
+      Log.warn("ImplicitDeviceSynchronization is not supported by this adapter");
     }
     std::string featureList;
     for (auto featureName : requiredFeatures) {
@@ -1129,7 +1184,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         .functionUserdata = nullptr,
     });
 
-    constexpr std::array enableToggles{
+    std::vector<const char*> enableToggles{
 #if _WIN32
         "use_dxc",
 #ifndef NDEBUG
@@ -1147,6 +1202,9 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
         "enable_immediate_error_handling",
         "gl_allow_context_on_multi_threads",
     };
+    if (g_backendType == wgpu::BackendType::Vulkan) {
+      enableToggles.push_back("vulkan_monolithic_pipeline_cache");
+    }
     constexpr std::array disableToggles{
         "timestamp_quantization",
         // Adreno strikes again!
@@ -1180,10 +1238,12 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     deviceDescriptor.SetDeviceLostCallback(
         wgpu::CallbackMode::AllowSpontaneous,
         [](const wgpu::Device& device, wgpu::DeviceLostReason reason, wgpu::StringView message) {
-          if (g_initialized) {
-            FATAL("Device lost: {}", message);
+          g_deviceLost.store(true, std::memory_order_release);
+          if (reason == wgpu::DeviceLostReason::Destroyed || !g_initialized ||
+              !g_surfaceActive.load(std::memory_order_acquire)) {
+            Log.warn("Device lost (reason={}): {}", underlying(reason), message);
           } else {
-            Log.warn("Device lost: {}", message);
+            FATAL("Device lost: {}", message);
           }
         });
     const auto future =
@@ -1247,9 +1307,22 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   return true;
 }
 
+void serialize_pipeline_caches() noexcept {
+#if defined(WEBGPU_DAWN) && defined(__ANDROID__)
+  std::lock_guard lock(g_deviceLifecycleMutex);
+  if (!g_initialized.load(std::memory_order_acquire) ||
+      g_deviceLost.load(std::memory_order_acquire) ||
+      g_backendType != wgpu::BackendType::Vulkan || !g_device) {
+    return;
+  }
+  dawn::native::PerformIdleTasks(g_device);
+#endif
+}
+
 void shutdown() {
-  g_initialized = false;
   gfx::gpu_synchronize();
+  serialize_pipeline_caches();
+  g_initialized.store(false, std::memory_order_release);
   gpu_prof::shutdown();
   g_CopyBindGroupLayout = {};
   g_CopyPipeline = {};
@@ -1259,15 +1332,25 @@ void shutdown() {
   g_ResampleBindGroupLayout = {};
   g_ResamplePipeline = {};
   g_ResampleUniformBuffer = {};
+  g_ResampleBindGroup = {};
+  g_ResampleLastMode = UINT32_MAX;
+  g_ResampleLastWidth = 0;
+  g_ResampleLastHeight = 0;
+  g_ResampleLastSourceView = nullptr;
+  g_ResampleLastSourceSampler = nullptr;
   g_resampledFrameBuffer = {};
   g_frameBuffer = {};
   g_frameBufferResolved = {};
   g_depthBuffer = {};
   g_normalBuffer = {};
   g_graphicsConfig.normalBuffer = false;
-  g_queue = {};
+  g_surfaceActive.store(false, std::memory_order_release);
   g_surface = {};
-  g_device = {};
+  {
+    std::lock_guard lock(g_deviceLifecycleMutex);
+    g_queue = {};
+    g_device = {};
+  }
   g_adapter = {};
   g_instance = {};
   cache_shutdown();
@@ -1314,10 +1397,20 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t 
   surfaceConfiguration.device = g_device;
   {
     window::SurfaceLock surfaceLock;
+    if (!g_surface || !window::is_presentable()) {
+      return;
+    }
     g_surface.Configure(&surfaceConfiguration);
   }
+  if (!sizeChanged && g_frameBuffer.texture) {
+    return;
+  }
   g_frameBuffer = create_render_texture(width, height, true);
-  g_frameBufferResolved = create_render_texture(width, height, false);
+  if (g_graphicsConfig.msaaSamples > 1) {
+    g_frameBufferResolved = create_render_texture(width, height, false);
+  } else {
+    g_frameBufferResolved = {};
+  }
   g_depthBuffer = create_depth_texture(width, height);
   if (g_graphicsConfig.normalBuffer) {
     g_normalBuffer = create_normal_texture(width, height);
@@ -1341,8 +1434,21 @@ bool refresh_surface(bool recreate) {
     }
     return false;
   }
-  if ((!g_surface || recreate) && !create_surface()) {
-    return false;
+  if (!g_surface || recreate) {
+    if (!create_surface()) {
+      return false;
+    }
+  } else {
+#if defined(__ANDROID__)
+    {
+      window::SurfaceLock surfaceLock;
+      if (window::is_presentable()) {
+        if (SDL_Window* window = window::get_sdl_window()) {
+          request_android_frame_rate(window);
+        }
+      }
+    }
+#endif
   }
   uint32_t width = g_graphicsConfig.surfaceConfiguration.width;
   uint32_t height = g_graphicsConfig.surfaceConfiguration.height;

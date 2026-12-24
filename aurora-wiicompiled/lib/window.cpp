@@ -58,10 +58,11 @@ constexpr Module Log{"aurora::window"};
 
 SDL_Window* g_window;
 SDL_Renderer* g_renderer;
-float g_frameBufferScale = 0.f;
-std::atomic_bool g_frameBufferAspectFit = true;
+std::atomic<float> g_frameBufferScale{0.f};
+std::atomic_bool g_frameBufferAspectFit{true};
+std::mutex g_presentAspectMutex;
 std::atomic_bool g_forceAspect169{false};
-std::atomic_bool g_presentSurfaceFill = false;
+bool g_presentSurfaceFill = false;
 int g_presentAspectWidth = 0;
 int g_presentAspectHeight = 0;
 AuroraWindowSize g_windowSize;
@@ -344,6 +345,9 @@ bool SDLCALL lifecycle_event_watch(void*, SDL_Event* event) {
   // pump until resume. They name no window.
   if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
     set_backgrounded(true);
+#if defined(SDL_PLATFORM_ANDROID) && defined(AURORA_ENABLE_GX)
+    webgpu::serialize_pipeline_caches();
+#endif
     return true;
   }
   if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
@@ -498,6 +502,7 @@ void process_event(SDL_Event& event) {
           .controller = event.gdevice.which,
       });
     }
+    break;
   case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
   case SDL_EVENT_GAMEPAD_BUTTON_UP:
     input::update_standard_gamepad_button(event.gbutton.which, event.gbutton.button,
@@ -638,6 +643,7 @@ bool create_window(AuroraBackend backend) {
   TRY(SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, backend != BACKEND_NULL),
       "Failed to set {}: {}", SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, SDL_GetError());
   g_window = SDL_CreateWindowWithProperties(props);
+  SDL_DestroyProperties(props);
   if (g_window == nullptr) {
     Log.error("Failed to create window: {}", SDL_GetError());
     return false;
@@ -664,6 +670,7 @@ bool create_renderer() {
   TRY(SDL_SetNumberProperty(props, SDL_PROP_RENDERER_CREATE_PRESENT_VSYNC_NUMBER, SDL_RENDERER_VSYNC_DISABLED),
       "Failed to set {}: {}", SDL_PROP_RENDERER_CREATE_PRESENT_VSYNC_NUMBER, SDL_GetError());
   g_renderer = SDL_CreateRendererWithProperties(props);
+  SDL_DestroyProperties(props);
   if (g_renderer == nullptr) {
     Log.error("Failed to create renderer: {}", SDL_GetError());
     return false;
@@ -752,11 +759,12 @@ AuroraWindowSize get_window_size() {
   int fb_w = native_fb_w;
   int fb_h = native_fb_h;
   const auto [baseW, baseH] = vi::configured_fb_size();
+  const float fbScale = g_frameBufferScale.load(std::memory_order_acquire);
   if (g_forceAspect169.load(std::memory_order_acquire) && native_fb_w > 0 && native_fb_h > 0) {
-    if (g_frameBufferScale > 0.f && baseW > 0 && baseH > 0) {
+    if (fbScale > 0.f && baseW > 0 && baseH > 0) {
       const auto [scaledW, scaledH] =
           scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH),
-                                       g_frameBufferScale, 16.f / 9.f);
+                                       fbScale, 16.f / 9.f);
       fb_w = scaledW;
       fb_h = scaledH;
     } else {
@@ -766,8 +774,8 @@ AuroraWindowSize get_window_size() {
                       std::max(1, static_cast<int>(std::lround(native_fb_w * (9.f / 16.f)))));
     }
   } else if (g_frameBufferAspectFit.load(std::memory_order_acquire) && baseW > 0 && baseH > 0) {
-    float renderScale = g_frameBufferScale > 0.f ? g_frameBufferScale : 1.f;
-    if (g_frameBufferScale <= 0.f) {
+    float renderScale = fbScale > 0.f ? fbScale : 1.f;
+    if (fbScale <= 0.f) {
       renderScale = std::min(static_cast<float>(native_fb_w) / static_cast<float>(baseW),
                              static_cast<float>(native_fb_h) / static_cast<float>(baseH));
       if (renderScale < 1.f) {
@@ -776,9 +784,9 @@ AuroraWindowSize get_window_size() {
     }
     fb_w = std::max(1, static_cast<int>(std::lround(static_cast<float>(baseW) * renderScale)));
     fb_h = std::max(1, static_cast<int>(std::lround(static_cast<float>(baseH) * renderScale)));
-  } else if (g_frameBufferScale > 0.f && baseW > 0 && baseH > 0) {
+  } else if (fbScale > 0.f && baseW > 0 && baseH > 0) {
     const auto [scaledW, scaledH] =
-        scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH), g_frameBufferScale,
+        scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH), fbScale,
                                      static_cast<float>(fb_w) / static_cast<float>(fb_h));
     fb_w = scaledW;
     fb_h = scaledH;
@@ -984,10 +992,9 @@ void set_frame_buffer_scale(float scale) {
   if (scale < 0.f) {
     scale = 0.f;
   }
-  if (g_frameBufferScale == scale) {
+  if (g_frameBufferScale.exchange(scale, std::memory_order_acq_rel) == scale) {
     return;
   }
-  g_frameBufferScale = scale;
   request_frame_buffer_resize();
 }
 
@@ -1008,7 +1015,8 @@ void set_force_aspect_16_9(bool force) {
 }
 
 void set_present_surface_fill(bool fill) {
-  g_presentSurfaceFill.store(fill, std::memory_order_release);
+  std::lock_guard lock(g_presentAspectMutex);
+  g_presentSurfaceFill = fill;
 }
 
 void lock_present_aspect_ratio(int width, int height) {
@@ -1016,6 +1024,7 @@ void lock_present_aspect_ratio(int width, int height) {
     unlock_present_aspect_ratio();
     return;
   }
+  std::lock_guard lock(g_presentAspectMutex);
   if (g_presentAspectWidth == width && g_presentAspectHeight == height) {
     return;
   }
@@ -1024,6 +1033,7 @@ void lock_present_aspect_ratio(int width, int height) {
 }
 
 void unlock_present_aspect_ratio() {
+  std::lock_guard lock(g_presentAspectMutex);
   g_presentAspectWidth = 0;
   g_presentAspectHeight = 0;
 }
@@ -1033,7 +1043,15 @@ bool get_present_aspect_ratio(float& aspect) noexcept {
     aspect = 16.f / 9.f;
     return true;
   }
-  if (g_presentSurfaceFill.load(std::memory_order_acquire) && g_window != nullptr) {
+  bool surfaceFill;
+  int aspectWidth, aspectHeight;
+  {
+    std::lock_guard lock(g_presentAspectMutex);
+    surfaceFill = g_presentSurfaceFill;
+    aspectWidth = g_presentAspectWidth;
+    aspectHeight = g_presentAspectHeight;
+  }
+  if (surfaceFill && g_window != nullptr) {
     // Queried once per presentation snapshot; use the cached native client size
     // instead of re-entering SDL for a value the window procedure already knows.
     uint32_t nativeWidth = 0;
@@ -1049,11 +1067,11 @@ bool get_present_aspect_ratio(float& aspect) noexcept {
       return true;
     }
   }
-  if (g_presentAspectWidth <= 0 || g_presentAspectHeight <= 0) {
+  if (aspectWidth <= 0 || aspectHeight <= 0) {
     aspect = 0.f;
     return false;
   }
-  aspect = (static_cast<float>(g_presentAspectWidth) / static_cast<float>(g_presentAspectHeight)) *
+  aspect = (static_cast<float>(aspectWidth) / static_cast<float>(aspectHeight)) *
            vi::present_aspect_correction();
   return aspect > 0.f;
 }

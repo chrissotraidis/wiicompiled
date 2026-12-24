@@ -66,7 +66,7 @@ enum class BufferMapState {
 
 std::array<wgpu::Buffer, StagingBufferCount> g_stagingBuffers;
 std::array<std::atomic<BufferMapState>, StagingBufferCount> g_mappingStates;
-uint32_t g_frameIndex = UINT32_MAX;
+std::atomic<uint32_t> g_frameIndex{UINT32_MAX};
 
 std::array<FramePacket, FrameSlotCount> g_framePackets;
 uint64_t g_nextFrameId = 1;
@@ -728,7 +728,24 @@ bool begin_frame() {
   }
 
   auto& frame = g_framePackets[frameSlot];
-  frame = {};
+  frame.renderPasses.clear();
+  frame.textureCopies.clear();
+  frame.encoderTasks.clear();
+  frame.readbackTasks.clear();
+  frame.ops.clear();
+  frame.textureUploads.clear();
+#ifdef AURORA_GFX_DEBUG_GROUPS
+  frame.debugMarkers.clear();
+#endif
+  frame.verts = {};
+  frame.uniforms = {};
+  frame.indices = {};
+  frame.storage = {};
+  frame.textureUpload = {};
+  frame.encoder = {};
+  frame.afterSubmitCallbacks.clear();
+  frame.copied = {};
+  frame.stats = {};
   frame.frameId = g_nextFrameId++;
   frame.frameIndex = g_frameIndex;
   frame.stagingBuffer = *stagingSlot;
@@ -779,7 +796,7 @@ void end_frame(EndFrameCallback callback) {
   const size_t frameSlot = recorded.frameSlot;
   const uint64_t frameId = frame.frameId;
   end_pipeline_frame();
-  ++g_frameIndex;
+  g_frameIndex.fetch_add(1, std::memory_order_release);
   // Interpolated copies are written into the mapped staging buffer, so this precedes the unmap.
   gx::finalize_frame_interpolation();
   const uint32_t interpolationSlots =
@@ -822,7 +839,28 @@ void end_frame(EndFrameCallback callback) {
     if (callback) {
       callback(encoder, std::move(afterSubmitCallbacks), replay);
     }
-    packet = {};
+    detail::recycle_frame_command_lists(packet);
+    packet.renderPasses.clear();
+    packet.textureCopies.clear();
+    packet.encoderTasks.clear();
+    packet.readbackTasks.clear();
+    packet.ops.clear();
+    packet.textureUploads.clear();
+#ifdef AURORA_GFX_DEBUG_GROUPS
+    packet.debugMarkers.clear();
+#endif
+    packet.verts = {};
+    packet.uniforms = {};
+    packet.indices = {};
+    packet.storage = {};
+    packet.textureUpload = {};
+    packet.encoder = {};
+    packet.afterSubmitCallbacks.clear();
+    packet.frameId = 0;
+    packet.frameIndex = 0;
+    packet.stagingBuffer = 0;
+    packet.copied = {};
+    packet.stats = {};
 
     g_frameSlots.release(frameSlot);
     notify_gpu_progress();
@@ -832,7 +870,7 @@ void end_frame(EndFrameCallback callback) {
   });
 }
 
-uint32_t current_frame() noexcept { return g_frameIndex; }
+uint32_t current_frame() noexcept { return g_frameIndex.load(std::memory_order_acquire); }
 
 void gpu_synchronize() { render_worker::synchronize(); }
 

@@ -146,6 +146,9 @@ using NodePtr = std::unique_ptr<Node>;
 
 class Parser {
 public:
+    static constexpr int kMaxDepth = 64;
+    static constexpr int kMaxNodes = 1024;
+
     explicit Parser(const std::string& text) : m_lexer(text) { Advance(); }
 
     NodePtr ParseExpression(std::string& error) {
@@ -165,6 +168,22 @@ public:
     }
 
 private:
+    struct DepthGuard {
+        int& depth;
+        explicit DepthGuard(int& d) : depth(d) { ++depth; }
+        ~DepthGuard() { --depth; }
+    };
+
+    NodePtr MakeNode(Kind kind, std::string& error) {
+        if (++m_nodes > kMaxNodes) {
+            error = "expression too complex";
+            return nullptr;
+        }
+        auto node = std::make_unique<Node>();
+        node->kind = kind;
+        return node;
+    }
+
     void Advance() {
         if (!m_lexer.Next(m_tok, m_lexError)) {
             m_tok = Token{};
@@ -196,6 +215,11 @@ private:
     }
 
     NodePtr ParseBinary(int minPrec, std::string& error) {
+        if (m_depth >= kMaxDepth) {
+            error = "expression too deeply nested";
+            return nullptr;
+        }
+        DepthGuard guard(m_depth);
         NodePtr lhs = ParseUnary(error);
         if (!lhs) {
             return nullptr;
@@ -211,8 +235,10 @@ private:
             if (!rhs) {
                 return nullptr;
             }
-            auto node = std::make_unique<Node>();
-            node->kind = BinaryKind(op);
+            auto node = MakeNode(BinaryKind(op), error);
+            if (!node) {
+                return nullptr;
+            }
             node->args.push_back(std::move(lhs));
             node->args.push_back(std::move(rhs));
             lhs = std::move(node);
@@ -221,6 +247,11 @@ private:
     }
 
     NodePtr ParseUnary(std::string& error) {
+        if (m_depth >= kMaxDepth) {
+            error = "expression too deeply nested";
+            return nullptr;
+        }
+        DepthGuard guard(m_depth);
         if (m_failed) {
             error = m_lexError;
             return nullptr;
@@ -235,38 +266,51 @@ private:
             if (op == "+") {
                 return inner;
             }
-            auto node = std::make_unique<Node>();
             if (op == "!") {
-                node->kind = Kind::Not;
+                auto node = MakeNode(Kind::Not, error);
+                if (!node) {
+                    return nullptr;
+                }
                 node->args.push_back(std::move(inner));
-            } else {
-                node->kind = Kind::Sub;
-                auto zero = std::make_unique<Node>();
-                zero->kind = Kind::Literal;
-                node->args.push_back(std::move(zero));
-                node->args.push_back(std::move(inner));
+                return node;
             }
+            auto node = MakeNode(Kind::Sub, error);
+            auto zero = node ? MakeNode(Kind::Literal, error) : nullptr;
+            if (!node || !zero) {
+                return nullptr;
+            }
+            node->args.push_back(std::move(zero));
+            node->args.push_back(std::move(inner));
             return node;
         }
         return ParsePrimary(error);
     }
 
     NodePtr ParsePrimary(std::string& error) {
+        if (m_depth >= kMaxDepth) {
+            error = "expression too deeply nested";
+            return nullptr;
+        }
+        DepthGuard guard(m_depth);
         if (m_failed) {
             error = m_lexError;
             return nullptr;
         }
         switch (m_tok.type) {
         case Token::Input: {
-            auto node = std::make_unique<Node>();
-            node->kind = Kind::Input;
+            auto node = MakeNode(Kind::Input, error);
+            if (!node) {
+                return nullptr;
+            }
             node->input = m_tok.text;
             Advance();
             return node;
         }
         case Token::Number: {
-            auto node = std::make_unique<Node>();
-            node->kind = Kind::Literal;
+            auto node = MakeNode(Kind::Literal, error);
+            if (!node) {
+                return nullptr;
+            }
             node->literal = std::strtod(m_tok.text.c_str(), nullptr);
             Advance();
             return node;
@@ -290,8 +334,10 @@ private:
             if (m_tok.type != Token::LParen) {
                 // A bare identifier is an input name, as Dolphin allows for
                 // simple cases such as "Start" or "LSHIFT".
-                auto node = std::make_unique<Node>();
-                node->kind = Kind::Input;
+                auto node = MakeNode(Kind::Input, error);
+                if (!node) {
+                    return nullptr;
+                }
                 node->input = name;
                 return node;
             }
@@ -301,8 +347,10 @@ private:
                 return nullptr;
             }
             Advance();
-            auto node = std::make_unique<Node>();
-            node->kind = it->second.kind;
+            auto node = MakeNode(it->second.kind, error);
+            if (!node) {
+                return nullptr;
+            }
             if (m_tok.type != Token::RParen) {
                 while (true) {
                     NodePtr arg = ParseBinary(0, error);
@@ -339,6 +387,8 @@ private:
     Token m_tok;
     std::string m_lexError;
     bool m_failed = false;
+    int m_depth = 0;
+    int m_nodes = 0;
 };
 
 // ---- evaluator ----------------------------------------------------------
@@ -383,6 +433,9 @@ double Eval(const Node& node, const InputSource& source) {
         const double v = Arg(node, 0, source);
         double lo = Arg(node, 1, source);
         double hi = Arg(node, 2, source);
+        if (!std::isfinite(v) || !std::isfinite(lo) || !std::isfinite(hi)) {
+            return 0.0;
+        }
         if (lo > hi) {
             std::swap(lo, hi);
         }
@@ -396,7 +449,8 @@ double Eval(const Node& node, const InputSource& source) {
     case Kind::FnTan:   return std::tan(Arg(node, 0, source));
     case Kind::FnDeadzone: {
         const double v = Arg(node, 0, source);
-        const double dz = std::clamp(Arg(node, 1, source), 0.0, 0.999);
+        const double rawDz = Arg(node, 1, source);
+        const double dz = std::isfinite(rawDz) ? std::clamp(rawDz, 0.0, 0.999) : 0.0;
         return std::copysign(std::max(0.0, std::abs(v) - dz) / (1.0 - dz), v);
     }
     case Kind::FnTimer: {
@@ -512,13 +566,20 @@ double Eval(const Node& node, const InputSource& source) {
         const double desired = Arg(node, 0, source);
         const double up = Arg(node, 1, source);
         const double down = node.args.size() == 3 ? Arg(node, 2, source) : up;
+        if (!std::isfinite(desired)) {
+            return node.value;
+        }
         const double rate = (desired < node.value) ? down : up;
-        const double maxMove = elapsed / rate;
-        if (!std::isfinite(maxMove)) {
+        if (!std::isfinite(rate) || rate <= 0.0) {
             node.value = desired;
-        } else {
-            const double diff = desired - node.value;
-            node.value += std::copysign(std::min(maxMove, std::abs(diff)), diff);
+        } else if (elapsed > 0.0) {
+            const double maxMove = elapsed / rate;
+            if (!std::isfinite(maxMove)) {
+                node.value = desired;
+            } else {
+                const double diff = desired - node.value;
+                node.value += std::copysign(std::min(maxMove, std::abs(diff)), diff);
+            }
         }
         return node.value;
     }

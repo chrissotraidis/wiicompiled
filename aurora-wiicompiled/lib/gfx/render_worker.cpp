@@ -11,13 +11,13 @@
 namespace aurora::gfx::render_worker {
 namespace {
 constexpr size_t QueueCapacity = 256;
-constexpr auto IdlePumpInterval = std::chrono::milliseconds{1};
+constexpr auto IdlePumpInterval = std::chrono::milliseconds{50};
 
 BoundedQueue g_queue{QueueCapacity};
 thread::Thread g_thread;
 std::atomic_bool g_running = false;
 std::atomic_size_t g_pendingItems = 0;
-std::thread::id g_workerThreadId;
+thread_local bool t_isWorkerThread = false;
 std::atomic<ProducerWaitCallback> g_producerWaitCallback = nullptr;
 
 void complete_sync(const std::shared_ptr<SyncState>& sync) {
@@ -33,7 +33,7 @@ void complete_sync(const std::shared_ptr<SyncState>& sync) {
 }
 
 void worker_main(std::stop_token token) {
-  g_workerThreadId = std::this_thread::get_id();
+  t_isWorkerThread = true;
 
   while (true) {
     bool closed = false;
@@ -56,7 +56,7 @@ void worker_main(std::stop_token token) {
     }
   }
 
-  g_workerThreadId = {};
+  t_isWorkerThread = false;
 }
 
 void enqueue(QueueItem item) {
@@ -78,8 +78,10 @@ void enqueue(QueueItem item) {
   }
 
   g_pendingItems.fetch_add(1, std::memory_order_acq_rel);
+  auto sync = item.sync;
   if (!g_queue.push(std::move(item))) {
     g_pendingItems.fetch_sub(1, std::memory_order_acq_rel);
+    complete_sync(sync);
   }
 }
 } // namespace
@@ -205,18 +207,16 @@ void initialize() {
 }
 
 void shutdown() {
-  if (!g_running.load(std::memory_order_acquire)) {
+  if (!g_running.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
-  enqueue({
-      .type = ItemType::Shutdown,
-  });
+  // Close the queue without pushing a sentinel or reopening it afterward:
+  // worker_main drains every already-queued item before exiting, and any concurrent
+  // caller that raced past g_running gets push() == false and immediately completes its sync.
+  g_queue.close();
   if (g_thread.joinable()) {
     g_thread.join();
   }
-  g_running.store(false, std::memory_order_release);
-  g_queue.close();
-  g_queue.reset();
   g_pendingItems.store(0, std::memory_order_release);
 }
 
@@ -282,7 +282,7 @@ bool synchronize_for(std::chrono::microseconds timeout) {
   return thread::wait_for(sync->cv, lock, timeout, [&] { return sync->complete; });
 }
 
-bool is_worker_thread() noexcept { return g_workerThreadId == std::this_thread::get_id(); }
+bool is_worker_thread() noexcept { return t_isWorkerThread; }
 
 bool is_idle() noexcept { return g_pendingItems.load(std::memory_order_acquire) == 0; }
 

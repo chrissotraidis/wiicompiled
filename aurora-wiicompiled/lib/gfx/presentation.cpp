@@ -150,11 +150,12 @@ bool admit_display_present(uint64_t atNanos) noexcept {
 }
 
 void report_display_present_wait(uint64_t waitNanos) noexcept {
-  // A present that waited for a vblank means the display queue is full.
+  // Only treat multi-vblank backpressure (> 1 refresh period) as display-queue saturation;
+  // a normal FIFO VSync wait of < 1 period must not starve subsequent frames.
   const uint64_t period = window::refresh_period_nanos();
-  if (period != 0 && waitNanos > period / 2) {
-    // Hold off for a full period before the next admit.
-    g_displayCredit = std::min(g_displayCredit, AdmitDisplayCredit - 1.0);
+  if (period != 0 && waitNanos > period) {
+    g_displayCredit = std::min(g_displayCredit, AdmitDisplayCredit - 0.5);
+    g_displayCreditAt = std::max(g_displayCreditAt, now_nanos());
   }
 }
 
@@ -181,37 +182,43 @@ void wait_until(uint64_t deadlineNanos) noexcept {
   if (now >= deadline) {
     return;
   }
-  const auto timerDeadline = deadline - now > SpinWindow ? deadline - SpinWindow : deadline;
+  if (deadline - now > SpinWindow) {
+    const auto timerDeadline = deadline - SpinWindow;
 #if defined(_WIN32)
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
-  struct HighResolutionTimer {
-    HANDLE handle = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                             TIMER_MODIFY_STATE | SYNCHRONIZE);
-    ~HighResolutionTimer() {
-      if (handle != nullptr) {
-        ::CloseHandle(handle);
+    struct HighResolutionTimer {
+      HANDLE handle = ::CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                               TIMER_MODIFY_STATE | SYNCHRONIZE);
+      ~HighResolutionTimer() {
+        if (handle != nullptr) {
+          ::CloseHandle(handle);
+        }
       }
-    }
-  };
-  static thread_local HighResolutionTimer timer;
-  if (timer.handle != nullptr && timerDeadline > now) {
-    const auto remaining = std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(
-        timerDeadline - now);
-    LARGE_INTEGER due{};
-    due.QuadPart = -std::max<int64_t>(remaining.count(), 1);
-    if (::SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0) != FALSE) {
-      ::WaitForSingleObject(timer.handle, INFINITE);
-    }
-  } else
+    };
+    static thread_local HighResolutionTimer timer;
+    if (timer.handle != nullptr && timerDeadline > now) {
+      const auto remaining = std::chrono::duration_cast<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(
+          timerDeadline - now);
+      LARGE_INTEGER due{};
+      due.QuadPart = -std::max<int64_t>(remaining.count(), 1);
+      if (::SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0) != FALSE) {
+        ::WaitForSingleObject(timer.handle, INFINITE);
+      }
+    } else
 #endif
-  {
-    std::this_thread::sleep_until(timerDeadline);
+    {
+      std::this_thread::sleep_until(timerDeadline);
+    }
   }
   while (PresentClock::now() < deadline) {
 #if defined(_WIN32)
     YieldProcessor();
+#elif defined(__aarch64__) || defined(__arm64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
 #else
     std::this_thread::yield();
 #endif

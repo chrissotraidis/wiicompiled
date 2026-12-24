@@ -26,12 +26,14 @@ uint32_t sDlWritePos = 0;
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 constexpr auto kProcessingMode = ProcessingMode::Thread;
-constexpr uint32_t kDrawBatchSize = 1;
+constexpr uint32_t kDrawBatchSize = 4;
 
 bool sFrameActive = false;
 uint32_t sPendingDraws = 0;
 std::atomic<uint64_t> sPublished{0};
 std::atomic<uint64_t> sProcessed{0};
+std::atomic<bool> sWorkerSleeping{false};
+std::atomic<bool> sDrainWaiting{false};
 uint64_t sStreamBase = 0;
 std::mutex sBufferMutex;
 std::atomic<uint32_t> sWorkerWake{0};
@@ -55,11 +57,13 @@ void dispatch_draw_done() noexcept {
 }
 
 void wake_worker() noexcept {
-  sWorkerWake.fetch_add(1, std::memory_order_release);
-  sWorkerWake.notify_all();
+  sWorkerWake.fetch_add(1, std::memory_order_seq_cst);
+  if (sWorkerSleeping.load(std::memory_order_seq_cst)) {
+    sWorkerWake.notify_one();
+  }
 }
 
-void process_to(uint64_t target, std::memory_order order) noexcept {
+void process_to(uint64_t target) noexcept {
   uint64_t processed = sProcessed.load(std::memory_order_relaxed);
   while (processed < target) {
     ProcessResult result{};
@@ -86,8 +90,10 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
       dispatch_draw_done();
     }
     processed += result.bytesProcessed;
-    sProcessed.store(processed, order);
-    sProcessed.notify_all();
+    sProcessed.store(processed, std::memory_order_seq_cst);
+    if (sDrainWaiting.load(std::memory_order_seq_cst)) {
+      sProcessed.notify_all();
+    }
   }
 }
 
@@ -98,14 +104,20 @@ void worker_main(std::stop_token token) noexcept {
     const uint64_t processed = sProcessed.load(std::memory_order_relaxed);
     const uint64_t published = sPublished.load(std::memory_order_acquire);
     if (published != processed) {
-      process_to(published, std::memory_order_release);
+      process_to(published);
       continue;
     }
 
     if (token.stop_requested()) {
       break;
     }
-    sWorkerWake.wait(event, std::memory_order_acquire);
+    sWorkerSleeping.store(true, std::memory_order_seq_cst);
+    if (sPublished.load(std::memory_order_seq_cst) == processed &&
+        sWorkerWake.load(std::memory_order_seq_cst) == event &&
+        !token.stop_requested()) {
+      sWorkerWake.wait(event, std::memory_order_acquire);
+    }
+    sWorkerSleeping.store(false, std::memory_order_relaxed);
   }
 }
 
@@ -199,7 +211,7 @@ void publish() noexcept {
     if (kProcessingMode == ProcessingMode::Thread) {
       wake_worker();
     } else {
-      process_to(target, std::memory_order_relaxed);
+      process_to(target);
     }
   }
 }
@@ -269,7 +281,7 @@ void drain() {
   case ProcessingMode::Drain:
   case ProcessingMode::Inline:
     sPublished.store(target, std::memory_order_relaxed);
-    process_to(target, std::memory_order_relaxed);
+    process_to(target);
     break;
   case ProcessingMode::Thread: {
     sPublished.store(target, std::memory_order_release);
@@ -277,10 +289,13 @@ void drain() {
 
     uint64_t processed = sProcessed.load(std::memory_order_acquire);
     if (processed < target) {
-      do {
+      sDrainWaiting.store(true, std::memory_order_seq_cst);
+      processed = sProcessed.load(std::memory_order_seq_cst);
+      while (processed < target) {
         sProcessed.wait(processed, std::memory_order_acquire);
         processed = sProcessed.load(std::memory_order_acquire);
-      } while (processed < target);
+      }
+      sDrainWaiting.store(false, std::memory_order_relaxed);
     }
     break;
   }

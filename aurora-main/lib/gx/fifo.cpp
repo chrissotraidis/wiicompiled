@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "tracy/Tracy.hpp"
 
@@ -36,10 +37,30 @@ void init() {
   detail::sDlWritePos = 0;
 }
 
+void shutdown() noexcept {
+  free(detail::sBufferData);
+  detail::sBufferData = nullptr;
+  detail::sBufferSize = 0;
+  detail::sBufferCapacity = 0;
+  detail::sInDisplayList = false;
+  detail::sDlBuffer = nullptr;
+  detail::sDlSize = 0;
+  detail::sDlWritePos = 0;
+}
+
 void write_data_grow(const void* data, uint32_t length) {
-  uint32_t needed = detail::sBufferSize + length;
-  uint32_t newCap = std::max(detail::sBufferCapacity * 2, needed);
-  detail::sBufferData = static_cast<uint8_t*>(realloc(detail::sBufferData, newCap));
+  if (length > std::numeric_limits<uint32_t>::max() - detail::sBufferSize) {
+    FATAL("GX FIFO buffer size overflow");
+  }
+  const uint32_t needed = detail::sBufferSize + length;
+  const uint64_t doubled = static_cast<uint64_t>(detail::sBufferCapacity) * 2u;
+  const uint32_t newCap = static_cast<uint32_t>(
+      std::min<uint64_t>(std::max<uint64_t>(doubled, needed), std::numeric_limits<uint32_t>::max()));
+  auto* grown = static_cast<uint8_t*>(realloc(detail::sBufferData, newCap));
+  if (grown == nullptr) {
+    FATAL("GX FIFO buffer realloc failed for {} bytes", newCap);
+  }
+  detail::sBufferData = grown;
   std::memcpy(detail::sBufferData + detail::sBufferSize, data, length);
   detail::sBufferSize = needed;
   detail::sBufferCapacity = newCap;

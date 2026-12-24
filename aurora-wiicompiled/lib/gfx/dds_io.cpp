@@ -67,11 +67,14 @@ constexpr uint32_t kDDSCapsMipmap = 0x00400000;
 constexpr uint32_t kDDSCaps2Cubemap = 0x00000200;
 constexpr uint32_t kDDSCaps2Volume = 0x00200000;
 
+constexpr uint32_t kMaxDdsDimension = 8192u;
+
 bool validate_dds_header(const DDSHeader& header) noexcept {
   if (header.size != sizeof(DDSHeader) || header.ddspf.size != sizeof(DDSPixelFormat)) {
     return false;
   }
-  if (header.width == 0 || header.height == 0) {
+  if (header.width == 0 || header.height == 0 ||
+      header.width > kMaxDdsDimension || header.height > kMaxDdsDimension) {
     return false;
   }
   if ((header.caps2 & (kDDSCaps2Cubemap | kDDSCaps2Volume)) != 0) { // Unsupported
@@ -312,12 +315,15 @@ std::optional<MipTailLayout> mip_tail_layout(const ParsedDDS& dds, uint32_t maxD
 
 std::optional<MipTail> slice_mip_tail(ArrayRef<uint8_t> bytes, const ParsedDDS& dds, uint32_t maxDimension) noexcept {
   const auto layout = mip_tail_layout(dds, maxDimension);
-  if (!layout.has_value() || layout->dataOffset > bytes.size() ||
+  if (!layout.has_value() || layout->dataSize == 0 || layout->dataOffset > bytes.size() ||
       layout->dataSize > bytes.size() - layout->dataOffset) {
     return std::nullopt;
   }
 
   ByteBuffer data{layout->dataSize};
+  if (data.data() == nullptr || data.size() != layout->dataSize) {
+    return std::nullopt;
+  }
   std::memcpy(data.data(), bytes.data() + layout->dataOffset, data.size());
   return MipTail{
       .texture =
@@ -345,6 +351,9 @@ std::optional<ConvertedTexture> parse_dds_bytes(ArrayRef<uint8_t> bytes) noexcep
   }
 
   ByteBuffer data{static_cast<size_t>(expectedSize)};
+  if (data.data() == nullptr || data.size() != static_cast<size_t>(expectedSize)) {
+    return std::nullopt;
+  }
   std::memcpy(data.data(), bytes.data() + dds->dataOffset, data.size());
   return ConvertedTexture{
       .format = dds->format,
@@ -355,12 +364,28 @@ std::optional<ConvertedTexture> parse_dds_bytes(ArrayRef<uint8_t> bytes) noexcep
   };
 }
 
+namespace {
+constexpr size_t kMaxDdsFileBytes = 128u * 1024u * 1024u;
+}
+
 std::optional<ConvertedTexture> load_dds_file(const std::filesystem::path& path) noexcept {
-  const auto bytes = io::read_file(path);
-  if (!bytes.has_value()) {
+  auto file = io::open_file(path, "rb");
+  if (!file) {
     return std::nullopt;
   }
-  return parse_dds_bytes(*bytes);
+  const Sint64 end = SDL_GetIOSize(file.get());
+  if (end <= 0 || static_cast<uint64_t>(end) > kMaxDdsFileBytes) {
+    return std::nullopt;
+  }
+  const size_t fileSize = static_cast<size_t>(end);
+  ByteBuffer bytes{fileSize};
+  if (bytes.data() == nullptr || bytes.size() != fileSize) {
+    return std::nullopt;
+  }
+  if (!io::read_at(file.get(), 0, bytes.data(), fileSize)) {
+    return std::nullopt;
+  }
+  return parse_dds_bytes(bytes);
 }
 
 std::optional<MipTail> parse_dds_mip_tail(ArrayRef<uint8_t> bytes, uint32_t maxDimension) noexcept {
@@ -375,7 +400,7 @@ std::optional<MipTail> load_dds_mip_tail(const std::filesystem::path& path, uint
     return std::nullopt;
   }
   const Sint64 end = SDL_GetIOSize(file.get());
-  if (end <= 0 || static_cast<uint64_t>(end) > SIZE_MAX) {
+  if (end <= 0 || static_cast<uint64_t>(end) > kMaxDdsFileBytes) {
     return std::nullopt;
   }
   const size_t fileSize = static_cast<size_t>(end);
@@ -390,11 +415,15 @@ std::optional<MipTail> load_dds_mip_tail(const std::filesystem::path& path, uint
     return std::nullopt;
   }
   const auto layout = mip_tail_layout(*dds, maxDimension);
-  if (!layout.has_value() || layout->dataOffset > fileSize || layout->dataSize > fileSize - layout->dataOffset) {
+  if (!layout.has_value() || layout->dataSize == 0 || layout->dataSize > kMaxDdsFileBytes ||
+      layout->dataOffset > fileSize || layout->dataSize > fileSize - layout->dataOffset) {
     return std::nullopt;
   }
 
   ByteBuffer data{layout->dataSize};
+  if (data.data() == nullptr || data.size() != layout->dataSize) {
+    return std::nullopt;
+  }
   if (!io::read_at(file.get(), layout->dataOffset, data.data(), data.size())) {
     return std::nullopt;
   }
@@ -431,16 +460,29 @@ ByteBuffer encode_rgba8_dds(uint32_t width, uint32_t height, ArrayRef<uint8_t> p
   };
   header.caps = 0x00001000;
 
-  ByteBuffer bytes{sizeof(uint32_t) + sizeof(DDSHeader) + pixels.size()};
+  constexpr size_t kHeaderBytes = sizeof(uint32_t) + sizeof(DDSHeader);
+  if (pixels.size() > SIZE_MAX - kHeaderBytes) {
+    return {};
+  }
+  const size_t totalBytes = kHeaderBytes + pixels.size();
+  ByteBuffer bytes{totalBytes};
+  if (bytes.data() == nullptr || bytes.size() != totalBytes) {
+    return {};
+  }
   std::memcpy(bytes.data(), &kDDSMagic, sizeof(kDDSMagic));
   std::memcpy(bytes.data() + sizeof(uint32_t), &header, sizeof(header));
-  std::memcpy(bytes.data() + sizeof(uint32_t) + sizeof(DDSHeader), pixels.data(), pixels.size());
+  if (!pixels.empty()) {
+    std::memcpy(bytes.data() + kHeaderBytes, pixels.data(), pixels.size());
+  }
   return bytes;
 }
 
 bool write_rgba8_dds(const std::filesystem::path& path, uint32_t width, uint32_t height,
                      ArrayRef<uint8_t> pixels) noexcept {
   const auto encoded = encode_rgba8_dds(width, height, pixels);
+  if (encoded.data() == nullptr || encoded.size() == 0) {
+    return false;
+  }
   return io::write_file(path, {encoded.data(), encoded.size()});
 }
 } // namespace aurora::gfx::dds

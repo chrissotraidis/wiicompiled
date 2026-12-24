@@ -6,7 +6,11 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace ThpDecoder {
 namespace {
@@ -78,7 +82,7 @@ uint16_t ReadBigEndian16(const uint8_t* data) {
     return static_cast<uint16_t>((data[0] << 8) | data[1]);
 }
 
-int32_t ParseQuantizationTables(const uint8_t* data, size_t size, DecodeContext& context) {
+int32_t ParseQuantizationTables(const uint8_t* data, size_t size, DecodeContext& context, bool buildTables) {
     size_t position = 0;
     while (position < size) {
         if (size - position < 65) {
@@ -91,17 +95,21 @@ int32_t ParseQuantizationTables(const uint8_t* data, size_t size, DecodeContext&
             return kBadSyntax;
         }
 
-        std::array<float, 64> natural{};
-        for (size_t i = 0; i < 64; ++i) {
-            natural[kNaturalOrder[i]] = static_cast<float>(data[position++]);
-        }
         QuantizationTable& table = context.quantizationTables[id];
-        for (size_t row = 0; row < 8; ++row) {
-            for (size_t column = 0; column < 8; ++column) {
-                const size_t index = row * 8 + column;
-                table.values[index] =
-                    static_cast<float>(static_cast<double>(natural[index]) * kAanScale[row] * kAanScale[column]);
+        if (buildTables) {
+            std::array<float, 64> natural{};
+            for (size_t i = 0; i < 64; ++i) {
+                natural[kNaturalOrder[i]] = static_cast<float>(data[position++]);
             }
+            for (size_t row = 0; row < 8; ++row) {
+                for (size_t column = 0; column < 8; ++column) {
+                    const size_t index = row * 8 + column;
+                    table.values[index] =
+                        static_cast<float>(static_cast<double>(natural[index]) * kAanScale[row] * kAanScale[column]);
+                }
+            }
+        } else {
+            position += 64;
         }
         table.valid = true;
     }
@@ -138,7 +146,7 @@ int32_t ParseFrameHeader(const uint8_t* data, size_t size, DecodeContext& contex
     return 0;
 }
 
-int32_t ParseHuffmanTables(const uint8_t* data, size_t size, DecodeContext& context) {
+int32_t ParseHuffmanTables(const uint8_t* data, size_t size, DecodeContext& context, bool buildTables) {
     size_t position = 0;
     while (position < size) {
         if (size - position < 17) {
@@ -160,7 +168,9 @@ int32_t ParseHuffmanTables(const uint8_t* data, size_t size, DecodeContext& cont
         if (symbolCount > table.symbols.size() || symbolCount > size - position) {
             return kBadSyntax;
         }
-        std::memcpy(table.symbols.data(), data + position, symbolCount);
+        if (buildTables) {
+            std::memcpy(table.symbols.data(), data + position, symbolCount);
+        }
         position += symbolCount;
 
         uint32_t code = 0;
@@ -170,15 +180,17 @@ int32_t ParseHuffmanTables(const uint8_t* data, size_t size, DecodeContext& cont
             if (code + count > (uint32_t{1} << length)) {
                 return kBadSyntax;
             }
-            table.firstCodes[length] = static_cast<uint16_t>(code);
-            table.symbolOffsets[length] = symbolOffset;
-            if (length <= kLookupBits) {
-                for (uint32_t i = 0; i < count; ++i) {
-                    const uint32_t first = (code + i) << (kLookupBits - length);
-                    const uint16_t entry =
-                        static_cast<uint16_t>((length << 8) | table.symbols[symbolOffset + i]);
-                    for (uint32_t fill = 0; fill < (uint32_t{1} << (kLookupBits - length)); ++fill) {
-                        table.lookup[first + fill] = entry;
+            if (buildTables) {
+                table.firstCodes[length] = static_cast<uint16_t>(code);
+                table.symbolOffsets[length] = symbolOffset;
+                if (length <= kLookupBits) {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        const uint32_t first = (code + i) << (kLookupBits - length);
+                        const uint16_t entry =
+                            static_cast<uint16_t>((length << 8) | table.symbols[symbolOffset + i]);
+                        for (uint32_t fill = 0; fill < (uint32_t{1} << (kLookupBits - length)); ++fill) {
+                            table.lookup[first + fill] = entry;
+                        }
                     }
                 }
             }
@@ -221,7 +233,7 @@ int32_t ParseScanHeader(const uint8_t* data, size_t size, DecodeContext& context
 }
 
 // Reads markers up to the start of scan; on success context.scanOffset is the first scan byte.
-int32_t ParseHeaders(const uint8_t* data, size_t size, DecodeContext& context) {
+int32_t ParseHeaders(const uint8_t* data, size_t size, DecodeContext& context, bool buildTables = true) {
     size_t position = 0;
     while (true) {
         if (position >= size || data[position++] != 0xFF) {
@@ -255,14 +267,17 @@ int32_t ParseHeaders(const uint8_t* data, size_t size, DecodeContext& context) {
             result = ParseFrameHeader(segment, payloadSize, context);
             break;
         case 0xC4:
-            result = ParseHuffmanTables(segment, payloadSize, context);
+            result = ParseHuffmanTables(segment, payloadSize, context, buildTables);
             break;
         case 0xDA:
             result = ParseScanHeader(segment, payloadSize, context);
             context.scanOffset = position;
+            if (result == 0 && (context.width == 0 || context.height == 0)) {
+                return kBadSyntax;
+            }
             return result;
         case 0xDB:
-            result = ParseQuantizationTables(segment, payloadSize, context);
+            result = ParseQuantizationTables(segment, payloadSize, context, buildTables);
             break;
         case 0xDD:
             if (payloadSize != 2) {
@@ -291,13 +306,26 @@ public:
         : mData{data}, mSize{size}, mPosition{byteOffset} {}
 
     void Refill() {
-        if (mSize - mPosition >= 8 && mPosition <= mSize) {
+        if (mBitCount >= 64) {
+            return;
+        }
+        if (mPosition <= mSize && mSize - mPosition >= 8) {
             // Load eight bytes at once; the bits past the whole bytes taken are loaded again
             // (with the same values) by the next refill.
             uint64_t next = 0;
-            for (int i = 0; i < 8; ++i) {
-                next = (next << 8) | mData[mPosition + i];
-            }
+            std::memcpy(&next, mData + mPosition, sizeof(next));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            // Already big-endian.
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            next = __builtin_bswap64(next);
+#elif defined(_WIN32)
+            next = _byteswap_uint64(next);
+#else
+            next = ((next & 0x00000000000000FFull) << 56) | ((next & 0x000000000000FF00ull) << 40) |
+                   ((next & 0x0000000000FF0000ull) << 24) | ((next & 0x00000000FF000000ull) << 8) |
+                   ((next & 0x000000FF00000000ull) >> 8) | ((next & 0x0000FF0000000000ull) >> 24) |
+                   ((next & 0x00FF000000000000ull) >> 40) | ((next & 0xFF00000000000000ull) >> 56);
+#endif
             mBuffer |= next >> mBitCount;
             const int bytesTaken = (63 - mBitCount) >> 3;
             mPosition += bytesTaken;
@@ -548,6 +576,9 @@ std::array<uint8_t, 64> InverseDct(const std::array<int16_t, 64>& coefficients, 
 // Blocks start on multiples of 8, so each block row is 8 consecutive bytes of one tile row.
 void WriteBlock(uint8_t* output, uint16_t width, uint16_t height, uint16_t blockX, uint16_t blockY,
                 const std::array<uint8_t, 64>& pixels) {
+    if (blockX >= width || blockY >= height) {
+        return;
+    }
     const size_t tilesPerRow = (width + 7) / 8;
     const bool fullWidth = width - blockX >= 8;
     for (uint16_t row = 0; row < 8 && blockY + row < height; ++row) {
@@ -583,7 +614,7 @@ int32_t ReadFrameSize(const uint8_t* data, size_t size, FrameSize& frameSize) {
         return kNoInput;
     }
     DecodeContext context{};
-    const int32_t result = ParseHeaders(data, size, context);
+    const int32_t result = ParseHeaders(data, size, context, /*buildTables=*/false);
     frameSize = {context.width, context.height};
     return result;
 }

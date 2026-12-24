@@ -65,12 +65,14 @@ struct Slot {
 
 struct PendingMap {
   size_t slotIdx = 0;
+  uint64_t generation = 0;
   wgpu::Buffer readbackBuffer;
   uint64_t byteSize = 0;
 };
 
 std::array<Slot, SlotCount> g_slots;
 size_t g_nextSlot = 0;
+uint64_t g_generation = 0;
 wgpu::BindGroupLayout g_bindGroupLayout;
 wgpu::ComputePipeline g_pipeline;
 bool g_snapshotRequested = false;
@@ -284,8 +286,11 @@ Slot* find_available_slot(uint32_t width, uint32_t height) {
   return nullptr;
 }
 
-void complete_slot(size_t slotIdx, wgpu::MapAsyncStatus status, wgpu::StringView message) {
+void complete_slot(size_t slotIdx, uint64_t generation, wgpu::MapAsyncStatus status, wgpu::StringView message) {
   std::lock_guard lock{g_mutex};
+  if (generation != g_generation || slotIdx >= g_slots.size()) {
+    return;
+  }
   auto& slot = g_slots[slotIdx];
   if (status == wgpu::MapAsyncStatus::Success) {
     const auto valueCount = static_cast<size_t>(slot.width) * static_cast<size_t>(slot.height);
@@ -310,12 +315,25 @@ void initialize() {
 }
 
 void shutdown() {
-  testing::reset();
-  g_pipeline = {};
-  g_bindGroupLayout = {};
-  for (auto& slot : g_slots) {
-    slot = {};
+  std::array<Slot, SlotCount> slotsToDestroy;
+  wgpu::ComputePipeline pipelineToDestroy;
+  wgpu::BindGroupLayout layoutToDestroy;
+  {
+    std::lock_guard lock{g_mutex};
+    ++g_generation;
+    g_snapshotRequested = false;
+    g_nextSlot = 0;
+    g_nextSnapshotTime = {};
+    g_latest = {};
+    slotsToDestroy = std::move(g_slots);
+    g_slots = {};
+    pipelineToDestroy = std::move(g_pipeline);
+    g_pipeline = {};
+    layoutToDestroy = std::move(g_bindGroupLayout);
+    g_bindGroupLayout = {};
   }
+  // Destroy buffers outside g_mutex so AllowSpontaneous MapAsync cancellation
+  // callbacks can acquire g_mutex without deadlocking or racing on g_slots.
 }
 
 void request_snapshot() noexcept {
@@ -360,7 +378,12 @@ void encode_frame_snapshot(const wgpu::CommandEncoder& cmd, const wgpu::TextureV
     return;
   }
   if (msaaSamples > 1) {
-    Log.fatal("Depth Peek from multisampled EFB targets is not supported");
+    static bool s_warnedMsaa = false;
+    if (!s_warnedMsaa) {
+      s_warnedMsaa = true;
+      Log.warn("Depth Peek from multisampled EFB targets is not supported; skipping");
+    }
+    return;
   }
 
   const Params params = make_params(sourceSize, mapping);
@@ -432,6 +455,7 @@ void after_submit() noexcept {
       slot.state = SlotState::MapPending;
       pendingMaps.push_back({
           .slotIdx = i,
+          .generation = g_generation,
           .readbackBuffer = slot.readbackBuffer,
           .byteSize = slot.byteSize,
       });
@@ -441,8 +465,9 @@ void after_submit() noexcept {
   for (const auto& pending : pendingMaps) {
     pending.readbackBuffer.MapAsync(
         wgpu::MapMode::Read, 0, pending.byteSize, wgpu::CallbackMode::AllowSpontaneous,
-        [slotIdx = pending.slotIdx](wgpu::MapAsyncStatus status, wgpu::StringView message) {
-          complete_slot(slotIdx, status, message);
+        [slotIdx = pending.slotIdx, generation = pending.generation](wgpu::MapAsyncStatus status,
+                                                                     wgpu::StringView message) {
+          complete_slot(slotIdx, generation, status, message);
         });
   }
 }

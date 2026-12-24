@@ -165,6 +165,8 @@ PPC_NATIVE_OVERRIDE_VOID(8016ee14, __GX__PEInit_8016ee14, (), ());
 // Display List Recording
 // ============================================================================
 
+extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size);
+
 extern "C" void GX__BeginDisplayList_80172e00(uint32_t la, uint32_t s) {
     try {
         uint32_t gd = Memory::Read32(kGXDataPtrAddr);
@@ -177,6 +179,7 @@ extern "C" void GX__BeginDisplayList_80172e00(uint32_t la, uint32_t s) {
         Memory::Write32(0x80344098, s);
         Memory::Write32(0x803440A4, la);
         Memory::Write32(0x803440A8, la);
+        Memory::Write8(kDlFifoAddr + kDlWrapFlagOffset, 0u);
         Memory::Write8(gd + 0x5F8u, 1u);
         // Mirror the guest fifo-object fields the FIFO write path consumes so
         // HleFifoWrite never has to read them back out of guest memory.
@@ -189,10 +192,12 @@ extern "C" void GX__BeginDisplayList_80172e00(uint32_t la, uint32_t s) {
 PPC_NATIVE_OVERRIDE_VOID(80172e00, GX__BeginDisplayList_80172e00, (uint32_t la, uint32_t s), (la, s));
 
 extern "C" uint32_t GX__EndDisplayList_80172eb4() {
+    const uint32_t dlBase = g_dlRecordState.base;
+    const uint32_t dlSize = g_dlRecordState.size;
     try {
         GXFlush();
-        GX__GetCPUFifo_8016cf10(0x80344090);
         const uint8_t wrapped = Memory::Read8(kDlFifoAddr + kDlWrapFlagOffset);
+        GX__GetCPUFifo_8016cf10(0x80344090);
         GX__SetCPUFifo_8016c94c(0x80344710);
 
         const uint32_t gd = Memory::Read32(kGXDataPtrAddr);
@@ -214,12 +219,18 @@ extern "C" uint32_t GX__EndDisplayList_80172eb4() {
         // "inactive" whenever the GXData pointer was null, so recording must
         // stop here even on the gd == 0 path.
         EndDisplayListRecording();
+        if (dlBase != 0 && dlSize != 0) {
+            GxNotifyDisplayListMemoryWrite(dlBase, dlSize);
+        }
 
         return wrapped == 0 ? Memory::Read32(kDlCountAddr) : 0;
     } catch (...) {
         // Leaving the shadow active would silently swallow every subsequent
         // FIFO write into a dead list.
         EndDisplayListRecording();
+        if (dlBase != 0 && dlSize != 0) {
+            GxNotifyDisplayListMemoryWrite(dlBase, dlSize);
+        }
         return 0;
     }
 }

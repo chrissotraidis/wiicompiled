@@ -251,7 +251,9 @@ class ByteBuffer {
 public:
   constexpr ByteBuffer() noexcept = default;
   explicit ByteBuffer(size_t size) noexcept
-  : m_data(static_cast<uint8_t*>(calloc(1, size))), m_length(size), m_capacity(size) {}
+  : m_data(size > 0 ? static_cast<uint8_t*>(calloc(1, size)) : nullptr),
+    m_length(m_data != nullptr ? size : 0),
+    m_capacity(m_data != nullptr ? size : 0) {}
   explicit ByteBuffer(uint8_t* data, size_t size) noexcept : m_data(data), m_capacity(size), m_owned(false) {}
   ~ByteBuffer() noexcept { release(); }
 
@@ -291,8 +293,13 @@ public:
   [[nodiscard]] bool empty() const noexcept { return m_length == 0; }
 
   void append(const void* data, size_t size) {
+    if (size > SIZE_MAX - m_length) {
+      abort();
+    }
     resize(m_length + size, false);
-    memcpy(m_data + m_length, data, size);
+    if (size > 0) {
+      memcpy(m_data + m_length, data, size);
+    }
     m_length += size;
   }
 
@@ -302,7 +309,18 @@ public:
   }
 
   void append_zeroes(size_t size) {
+    if (size > SIZE_MAX - m_length) {
+      abort();
+    }
     resize(m_length + size, true);
+    m_length += size;
+  }
+
+  void append_uninitialized(size_t size) {
+    if (size > SIZE_MAX - m_length) {
+      abort();
+    }
+    resize(m_length + size, false);
     m_length += size;
   }
 
@@ -337,7 +355,11 @@ private:
       return;
     }
     if (m_data == nullptr) {
-      m_data = static_cast<uint8_t*>(malloc(size));
+      uint8_t* allocated = static_cast<uint8_t*>(malloc(size));
+      if (allocated == nullptr) {
+        abort();
+      }
+      m_data = allocated;
       m_owned = true;
       m_capacity = size;
     } else if (size > m_capacity) {
@@ -345,8 +367,12 @@ private:
         fprintf(stderr, "ByteBuffer overflow: %zu bytes requested, mapped capacity %zu\n", size, m_capacity);
         abort();
       }
-      const size_t capacity = std::max(size, m_capacity * 2);
-      m_data = static_cast<uint8_t*>(realloc(m_data, capacity));
+      const size_t capacity = m_capacity > SIZE_MAX / 2 ? size : std::max(size, m_capacity * 2);
+      uint8_t* grown = static_cast<uint8_t*>(realloc(m_data, capacity));
+      if (grown == nullptr) {
+        abort();
+      }
+      m_data = grown;
       m_capacity = capacity;
     }
     // Reused capacity holds stale bytes, so zero exactly the newly exposed range.

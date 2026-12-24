@@ -8,6 +8,7 @@
 // RAM: the game brackets them with DCInvalidateRange (not a flush), so the GX
 // layer's caches must be notified explicitly that these bytes changed.
 extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
+extern "C" void GxNotifyGuestRamOverwrite(uint32_t addr, uint32_t size);
 #include "hle/storage/riivolution.h"
 #include "ppc_runtime.h"
 #include "recomp_mod_loader.h"
@@ -29,6 +30,8 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <thread>
+#include <chrono>
 #include <utility>
 #include <cctype>
 
@@ -77,8 +80,8 @@ struct DVDFileEntry {
 };
 
 struct FstFileEntry {
-    uint32_t start;
-    uint32_t end;
+    uint64_t start;
+    uint64_t end;
     uint32_t size;
     std::string dvdPath;
     fs::path hostPath;
@@ -116,7 +119,7 @@ static void CopyToGuestAsDma(uint32_t dest, const uint8_t* data, size_t size) {
             Memory::Write8(dest + static_cast<uint32_t>(i), data[i]);
         }
     }
-    GxNotifyGuestRamDmaWrite(dest, static_cast<uint32_t>(size));
+    GxNotifyGuestRamOverwrite(dest, static_cast<uint32_t>(size));
 }
 
 // Host path strings only ever leave this module as UTF-8 display text.
@@ -255,7 +258,8 @@ static void LoadFstIndex() {
     fstFile.seekg(0, std::ios::end);
     const std::streamsize size = fstFile.tellg();
     fstFile.seekg(0, std::ios::beg);
-    if (size < 12) {
+    constexpr std::streamsize kMaxFstBytes = 16 * 1024 * 1024;
+    if (size < 12 || size > kMaxFstBytes) {
         return;
     }
 
@@ -305,9 +309,37 @@ static void LoadFstIndex() {
         }
 
         const char* namePtr = reinterpret_cast<const char*>(&data[stringBase + nameOffset]);
-        std::string name(namePtr);
+        const size_t maxNameLen = data.size() - (stringBase + nameOffset);
+        const void* nul = std::memchr(namePtr, '\0', maxNameLen);
+        if (!nul) {
+            break;
+        }
+        std::string name(namePtr, static_cast<const char*>(nul) - namePtr);
+        const auto isSafeFstName = [](const std::string& candidate) -> bool {
+            if (candidate.empty() || candidate == "." || candidate == "..") {
+                return false;
+            }
+            for (const char ch : candidate) {
+                if (ch == '/' || ch == '\\' || ch == ':' || ch == '\0') {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!isSafeFstName(name)) {
+            if (type != 0) {
+                const uint32_t nextIndex = BigEndian::Read32(&data[entryOff + 8]);
+                if (nextIndex > i) {
+                    i = std::min(nextIndex, entryCount) - 1;
+                }
+            }
+            continue;
+        }
 
         if (type != 0) {
+            if (stack.size() >= 64) {
+                break;
+            }
             const uint32_t nextIndex = BigEndian::Read32(&data[entryOff + 8]);
             std::string dirPath = stack.back().path;
             if (!dirPath.empty()) {
@@ -327,12 +359,8 @@ static void LoadFstIndex() {
         }
         relPath += name;
 
-        const uint64_t startBytes64 = static_cast<uint64_t>(fileOffset) * 4ull;
-        if (startBytes64 > 0xFFFFFFFFu) {
-            continue;
-        }
-        const uint32_t startBytes = static_cast<uint32_t>(startBytes64);
-        const uint32_t endBytes = startBytes + fileSize;
+        const uint64_t startBytes = static_cast<uint64_t>(fileOffset) * 4ull;
+        const uint64_t endBytes = startBytes + static_cast<uint64_t>(fileSize);
 
         FstFileEntry entry;
         entry.start = startBytes;
@@ -376,15 +404,16 @@ struct AbsReadResult {
 static bool ResolveAbsRead(uint32_t offset, uint32_t length, AbsReadResult& out) {
     // The extent table is available after DVDInit publishes the FST.
     DVDInit_8015EA1C();
-    const PublishedExtent* extent = FindPublishedExtentForByteOffset(offset);
-    uint64_t effectiveOffset = offset;
+    // Revolution SDK DVDReadAbsAsyncPrio / DVDLowRead pass four-byte word offsets;
+    // probe the scaled word offset first and only fall back to raw byte offset.
+    const uint64_t scaledOffset = static_cast<uint64_t>(offset) * 4ull;
+    const PublishedExtent* extent = FindPublishedExtentForByteOffset(scaledOffset);
+    uint64_t effectiveOffset = scaledOffset;
 
     if (!extent) {
-        // Accept both byte offsets and the FST's four-byte word offsets.
-        const uint64_t scaledOffset = static_cast<uint64_t>(offset) * 4ull;
-        extent = FindPublishedExtentForByteOffset(scaledOffset);
+        extent = FindPublishedExtentForByteOffset(offset);
         if (extent) {
-            effectiveOffset = scaledOffset;
+            effectiveOffset = offset;
         }
     }
 
@@ -393,9 +422,13 @@ static bool ResolveAbsRead(uint32_t offset, uint32_t length, AbsReadResult& out)
     }
 
     const DVDFileEntry& entry = g_fileEntries[extent->entryIndex];
-    const uint32_t fileOffset = static_cast<uint32_t>(effectiveOffset - extent->startBytes);
+    const uint64_t relOffset64 = effectiveOffset - extent->startBytes;
+    if (relOffset64 > entry.size) {
+        return false;
+    }
+    const uint32_t fileOffset = static_cast<uint32_t>(relOffset64);
     uint32_t readLength = length;
-    if (readLength == 0 || fileOffset + readLength > entry.size) {
+    if (readLength == 0 || readLength > entry.size - fileOffset) {
         readLength = entry.size - fileOffset;
     }
 
@@ -764,8 +797,14 @@ static fs::path ResolveDvdMappedHostPath(const std::string& dvdPath, const fs::p
     }
 
     for (const auto& overlay : RuntimeRiivolution::Overlays()) {
-        const fs::path candidate = overlay.root / fs::path(normalized.substr(1));
         std::error_code ec;
+        if (dvdPath.size() > 1 && dvdPath[0] == '/') {
+            const fs::path exactCase = overlay.root / fs::path(dvdPath.substr(1));
+            if (fs::is_regular_file(exactCase, ec)) {
+                return exactCase;
+            }
+        }
+        const fs::path candidate = overlay.root / fs::path(normalized.substr(1));
         if (fs::is_regular_file(candidate, ec)) {
             return candidate;
         }
@@ -832,7 +871,9 @@ static void BuildAndPublishRuntimeFst() {
             mapped->second >= static_cast<int32_t>(g_fileEntries.size())) {
             continue;
         }
-        g_fileEntries[mapped->second].discOffsetWords = fstFile.start / 4u;
+        if (g_fileEntries[mapped->second].size <= fstFile.size) {
+            g_fileEntries[mapped->second].discOffsetWords = static_cast<uint32_t>(fstFile.start / 4ull);
+        }
     }
 
     // Give runtime-added files unique synthetic disc ranges so reads can find them.
@@ -1061,6 +1102,23 @@ PPC_NATIVE_OVERRIDE_VOID(8015EA1C, DVDInit_8015EA1C, (), ());
 
 // FST-only DVD functions run translated so mods can override them safely.
 
+static bool ReadDvdHostWithRetry(const fs::path& hostPath, uint32_t offset, uint32_t length,
+                                 std::vector<uint8_t>& out, DvdReadContract::HostReadFailure& failure) {
+    if (length == 0) {
+        out.clear();
+        return true;
+    }
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (DvdReadContract::ReadExact(hostPath, offset, length, out, failure)) {
+            return true;
+        }
+        if (attempt + 1 < 3) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    return false;
+}
+
 // 0x8015E834 -> DVDReadPrio
 extern "C" int32_t DVDReadPrio_8015E834(uint32_t fileInfoPtr, uint32_t bufferPtr, int32_t length, int32_t offset, int32_t prio)
 {
@@ -1097,6 +1155,14 @@ extern "C" int32_t DVDReadPrio_8015E834(uint32_t fileInfoPtr, uint32_t bufferPtr
     const uint64_t requestedOffset = extentBias + static_cast<uint32_t>(offset);
     uint32_t uLength = (uint32_t)length;
 
+    if ((uLength == 0 && requestedOffset <= entry.size) ||
+        (entry.size == 0 && requestedOffset == 0)) {
+        Memory::Write32(fileInfoPtr + DVD_CB_OFFSET_TRANSFERRED, 0);
+        Memory::Write32(fileInfoPtr + DVD_CB_OFFSET_STATE, DVD_STATE_END);
+        CompleteDvdCancelState();
+        return 0;
+    }
+
     if (requestedOffset >= entry.size) {
         return DvdReadFatal(fileInfoPtr, HostPathText(entry.hostPath), offset, uLength,
                             "read offset is outside the indexed DVD file");
@@ -1114,7 +1180,7 @@ extern "C" int32_t DVDReadPrio_8015E834(uint32_t fileInfoPtr, uint32_t bufferPtr
 
     std::vector<uint8_t> tempBuf;
     DvdReadContract::HostReadFailure failure;
-    if (!DvdReadContract::ReadExact(entry.hostPath, uOffset, uLength, tempBuf, failure)) {
+    if (!ReadDvdHostWithRetry(entry.hostPath, uOffset, uLength, tempBuf, failure)) {
         return DvdReadFatal(fileInfoPtr, HostPathText(entry.hostPath), offset, uLength,
                             DvdReadContract::Describe(failure));
     }
@@ -1170,7 +1236,9 @@ extern "C" int32_t DVD__ReadAbsAsyncPrio_HLE_801628cc(uint32_t cmdBlockPtr,
             bytesRead = DvdReadFatal(cmdBlockPtr, "<unmapped DVD offset>", absoluteOffset,
                                      requestedLength,
                                      "absolute DVD read offset is not mapped to a host file");
-        } else if (requestedLength != 0 && readInfo.readLength != requestedLength) {
+        } else if (requestedLength != 0 &&
+                   static_cast<uint64_t>(requestedLength) >
+                       ((static_cast<uint64_t>(readInfo.entry->size - readInfo.fileOffset) + 31ull) & ~31ull)) {
             bytesRead = DvdReadFatal(cmdBlockPtr, HostPathText(readInfo.entry->hostPath),
                                      readInfo.fileOffset, requestedLength,
                                      "requested range extends beyond the indexed DVD file");
@@ -1181,15 +1249,19 @@ extern "C" int32_t DVD__ReadAbsAsyncPrio_HLE_801628cc(uint32_t cmdBlockPtr,
         } else {
             std::vector<uint8_t> tempBuf;
             DvdReadContract::HostReadFailure failure;
-            if (!DvdReadContract::ReadExact(readInfo.entry->hostPath,
-                                            readInfo.fileOffset,
-                                            readInfo.readLength,
-                                            tempBuf,
-                                            failure)) {
+            if (!ReadDvdHostWithRetry(readInfo.entry->hostPath,
+                                      readInfo.fileOffset,
+                                      readInfo.readLength,
+                                      tempBuf,
+                                      failure)) {
                 bytesRead = DvdReadFatal(cmdBlockPtr, HostPathText(readInfo.entry->hostPath),
                                          readInfo.fileOffset, readInfo.readLength,
                                          DvdReadContract::Describe(failure));
             } else {
+                // Real Wii DMA reads round length up to a 32-byte boundary; zero-pad up to 31 trailing bytes.
+                if (requestedLength > tempBuf.size()) {
+                    tempBuf.resize(requestedLength, 0);
+                }
                 CopyToGuestAsDma(bufferPtr, tempBuf.data(), tempBuf.size());
                 bytesRead = static_cast<int32_t>(tempBuf.size());
                 NotePipelineSceneForRead(*readInfo.entry);
@@ -1285,7 +1357,8 @@ extern "C" int32_t DVDLowRead_80166330(uint32_t buffer, uint32_t length, uint32_
                            "absolute DVD read offset is not mapped to a host file");
         return finish(false);
     }
-    if (readInfo.readLength != length) {
+    if (static_cast<uint64_t>(length) >
+        ((static_cast<uint64_t>(readInfo.entry->size - readInfo.fileOffset) + 31ull) & ~31ull)) {
         ReportDvdReadError(HostPathText(readInfo.entry->hostPath), readInfo.fileOffset, length,
                            "requested range extends beyond the indexed DVD file");
         return finish(false);
@@ -1298,16 +1371,19 @@ extern "C" int32_t DVDLowRead_80166330(uint32_t buffer, uint32_t length, uint32_
 
     std::vector<uint8_t> tempBuf;
     DvdReadContract::HostReadFailure failure;
-    if (!DvdReadContract::ReadExact(readInfo.entry->hostPath,
-                                    readInfo.fileOffset,
-                                    readInfo.readLength,
-                                    tempBuf,
-                                    failure)) {
+    if (!ReadDvdHostWithRetry(readInfo.entry->hostPath,
+                              readInfo.fileOffset,
+                              readInfo.readLength,
+                              tempBuf,
+                              failure)) {
         ReportDvdReadError(HostPathText(readInfo.entry->hostPath), readInfo.fileOffset,
                            readInfo.readLength, DvdReadContract::Describe(failure));
         return finish(false);
     }
 
+    if (length > tempBuf.size()) {
+        tempBuf.resize(length, 0);
+    }
     CopyToGuestAsDma(buffer, tempBuf.data(), tempBuf.size());
     return finish(true);
 }

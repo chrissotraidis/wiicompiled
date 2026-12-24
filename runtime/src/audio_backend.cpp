@@ -3,9 +3,12 @@
 #include "runtime_log.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <vector>
 
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
@@ -54,6 +57,15 @@ void AudioBackend::SetPausedForHost(bool paused) {
 }
 
 bool AudioBackend::OpenPlaybackStreamLocked(uint32_t sampleRate, uint32_t channels) {
+#if defined(__ANDROID__)
+    if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            RT_LOG(RT_TAG_AUDIO) << "[KartPadAudio] SDL_InitSubSystem(SDL_INIT_AUDIO) failed: "
+                                 << SDL_GetError() << std::endl;
+            return false;
+        }
+    }
+#endif
     SDL_AudioSpec spec{};
     spec.format = SDL_AUDIO_S16LE;
     spec.channels = static_cast<int>(channels);
@@ -200,6 +212,14 @@ bool AudioBackend::EnsureAndroidStreamActiveLocked() {
     if (g_pendingForegroundResume.exchange(false, std::memory_order_acq_rel)) {
         m_nextReopenAttemptMs = 0;
         g_nextSubsystemResetAttemptMs = 0;
+        if (m_stream) {
+            // If backgrounding lost the try_to_lock race, AAudio may have stalled/disconnected
+            // while paused; tear down the stale stream so it reopens cleanly (#633).
+            ResettingAudioSubsystemGuard guard;
+            SDL_DestroyAudioStream(m_stream);
+            m_stream = nullptr;
+            RT_LOG(RT_TAG_AUDIO) << "[KartPadAudio] foreground resume closed stale playback stream for reopen" << std::endl;
+        }
     }
     const uint64_t now = SDL_GetTicks();
     if (m_needsSubsystemReset.load(std::memory_order_acquire)) {
@@ -273,7 +293,7 @@ bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channel
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
 #endif
 
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+    if (SDL_WasInit(SDL_INIT_AUDIO) == 0 && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         RT_LOG(RT_TAG_AUDIO) << "SDL_InitSubSystem(SDL_INIT_AUDIO) failed: " << SDL_GetError() << std::endl;
         return false;
     }
@@ -400,17 +420,63 @@ void AudioBackend::LogQueueTelemetryLocked(int queued, bool final) {
                          << QueueLimitBytesLocked() << " bytes" << std::endl;
 }
 
+namespace {
+void ConvertWiiAiStereoBE16ToLE16(const uint8_t* data, int16_t* dst, size_t frameCount) noexcept {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    (defined(__clang__) || defined(__GNUC__))
+    // Wii AI stereo frames are [R_hi, R_lo, L_hi, L_lo]. Reversing the 4 bytes
+    // yields little-endian [L_lo, L_hi, R_lo, R_hi] (left then right) in a
+    // single REV32/bswap32 per stereo frame.
+    for (size_t frame = 0; frame < frameCount; ++frame) {
+        uint32_t word = 0;
+        std::memcpy(&word, data + frame * 4, sizeof(word));
+        word = __builtin_bswap32(word);
+        std::memcpy(dst + frame * 2, &word, sizeof(word));
+    }
+#else
+    for (size_t frame = 0; frame < frameCount; ++frame) {
+        const size_t rightOffset = frame * 4;
+        const size_t leftOffset = rightOffset + 2;
+        const uint16_t right = static_cast<uint16_t>(data[rightOffset]) << 8 |
+                               static_cast<uint16_t>(data[rightOffset + 1]);
+        const uint16_t left = static_cast<uint16_t>(data[leftOffset]) << 8 |
+                              static_cast<uint16_t>(data[leftOffset + 1]);
+        dst[frame * 2] = static_cast<int16_t>(left);
+        dst[frame * 2 + 1] = static_cast<int16_t>(right);
+    }
+#endif
+}
+} // namespace
+
 bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
     if (!data || bytes == 0) {
         return false;
     }
 
+    const size_t sampleCount = bytes / sizeof(int16_t);
+    const size_t frameCount = sampleCount / 2;
+    if (frameCount == 0) {
+        return false;
+    }
+
+    // Convert stereo BE16 + R/L swap outside m_mutex so audio-thread lock hold
+    // stays minimal and SDL event watches never stall on PCM conversion.
+    std::array<int16_t, 2048> stackBuffer{};
+    std::vector<int16_t> heapBuffer;
+    int16_t* converted = stackBuffer.data();
+    const size_t stereoSamples = frameCount * 2;
+    if (stereoSamples > stackBuffer.size()) {
+        heapBuffer.resize(stereoSamples);
+        converted = heapBuffer.data();
+    }
+    ConvertWiiAiStereoBE16ToLE16(data, converted, frameCount);
+
     std::lock_guard<std::mutex> lock(m_mutex);
 #if defined(__ANDROID__)
-    if (m_suspendedForBackground.load(std::memory_order_acquire)) {
-        return true;
-    }
-    if (m_initialized && (!m_stream || m_needsSubsystemReset.load(std::memory_order_acquire))) {
+    if (m_initialized && (!m_stream || m_suspendedForBackground.load(std::memory_order_acquire) ||
+                          g_pendingBackgroundSuspend.load(std::memory_order_acquire) ||
+                          m_needsSubsystemReset.load(std::memory_order_acquire) ||
+                          g_pendingForegroundResume.load(std::memory_order_acquire))) {
         if (!EnsureAndroidStreamActiveLocked()) {
             return true;
         }
@@ -420,32 +486,11 @@ bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
         return false;
     }
 
-    const size_t sampleCount = bytes / sizeof(int16_t);
-    if (sampleCount == 0) {
-        return false;
-    }
-
-    if (m_convertBuffer.size() < sampleCount) {
-        m_convertBuffer.resize(sampleCount);
-    }
-
-    const size_t frameCount = sampleCount / 2;
-    for (size_t frame = 0; frame < frameCount; ++frame) {
-        const size_t rightOffset = frame * 4;
-        const size_t leftOffset = rightOffset + 2;
-        const uint16_t right = static_cast<uint16_t>(data[rightOffset]) << 8 |
-                               static_cast<uint16_t>(data[rightOffset + 1]);
-        const uint16_t left = static_cast<uint16_t>(data[leftOffset]) << 8 |
-                              static_cast<uint16_t>(data[leftOffset + 1]);
-        m_convertBuffer[frame * 2] = static_cast<int16_t>(left);
-        m_convertBuffer[frame * 2 + 1] = static_cast<int16_t>(right);
-    }
-
-    const int lenBytes = static_cast<int>(frameCount * 2 * sizeof(int16_t));
+    const int lenBytes = static_cast<int>(stereoSamples * sizeof(int16_t));
     if (!QueueHasCapacityLocked(lenBytes)) {
         return true;
     }
-    if (!SDL_PutAudioStreamData(m_stream, m_convertBuffer.data(), lenBytes)) {
+    if (!SDL_PutAudioStreamData(m_stream, converted, lenBytes)) {
         RT_LOG(RT_TAG_AUDIO) << "SDL_PutAudioStreamData failed: " << SDL_GetError() << std::endl;
 #if defined(__ANDROID__)
         SDL_DestroyAudioStream(m_stream);
@@ -459,9 +504,9 @@ bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
     m_submittedBytes += static_cast<uint64_t>(lenBytes);
     if (!m_reportedAudibleBlock) {
         const auto peak = std::max_element(
-            m_convertBuffer.begin(), m_convertBuffer.begin() + sampleCount,
+            converted, converted + stereoSamples,
             [](int16_t a, int16_t b) { return std::abs(static_cast<int>(a)) < std::abs(static_cast<int>(b)); });
-        if (peak != m_convertBuffer.begin() + sampleCount && *peak != 0) {
+        if (peak != converted + stereoSamples && *peak != 0) {
             m_reportedAudibleBlock = true;
             RT_LOG(RT_TAG_AUDIO) << "non-silent PCM reached host playback: peak="
                                  << std::abs(static_cast<int>(*peak))
@@ -480,10 +525,10 @@ bool AudioBackend::PushSamplesLE16(const int16_t* samples, size_t sampleCount) {
 
     std::lock_guard<std::mutex> lock(m_mutex);
 #if defined(__ANDROID__)
-    if (m_suspendedForBackground.load(std::memory_order_acquire)) {
-        return true;
-    }
-    if (m_initialized && (!m_stream || m_needsSubsystemReset.load(std::memory_order_acquire))) {
+    if (m_initialized && (!m_stream || m_suspendedForBackground.load(std::memory_order_acquire) ||
+                          g_pendingBackgroundSuspend.load(std::memory_order_acquire) ||
+                          m_needsSubsystemReset.load(std::memory_order_acquire) ||
+                          g_pendingForegroundResume.load(std::memory_order_acquire))) {
         if (!EnsureAndroidStreamActiveLocked()) {
             return true;
         }

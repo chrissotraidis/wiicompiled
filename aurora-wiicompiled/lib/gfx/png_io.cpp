@@ -1,5 +1,8 @@
 #include "png_io.hpp"
 
+#include <memory>
+#include <vector>
+
 #include "../io.hpp"
 #include "png.h"
 
@@ -48,13 +51,17 @@ std::optional<ConvertedTexture> parse_png_bytes(ArrayRef<uint8_t> bytes) noexcep
     return std::nullopt;
   }
 
-  // I'm scared of putting any locals after that setjmp.
-  std::vector<png_bytep> rowPointers;
-  ByteBuffer imageData{};
-  png_uint_32 width, height;
-  int bit_depth, color_type, interlace_type, compression_type, filter_type;
-  size_t rowBytes;
-  int i;
+  constexpr png_uint_32 kMaxPngDim = 8192u;
+  constexpr uint64_t kMaxPngDecodedBytes = 256ull * 1024ull * 1024ull;
+  png_set_user_limits(structs.pStruct, kMaxPngDim, kMaxPngDim);
+
+  struct DecodeState {
+    std::vector<png_bytep> rowPointers;
+    ByteBuffer imageData{};
+    png_uint_32 width = 0;
+    png_uint_32 height = 0;
+  };
+  auto state = std::make_unique<DecodeState>();
 
   if (setjmp(png_jmpbuf(structs.pStruct))) {
     Log.error("libpng encountered an error");
@@ -64,8 +71,14 @@ std::optional<ConvertedTexture> parse_png_bytes(ArrayRef<uint8_t> bytes) noexcep
   png_set_read_fn(structs.pStruct, &cursor, readPngData);
   png_read_info(structs.pStruct, structs.pInfo);
 
-  if (!png_get_IHDR(structs.pStruct, structs.pInfo, &width, &height, &bit_depth, &color_type, &interlace_type, &compression_type, &filter_type)) {
+  int bit_depth = 0, color_type = 0, interlace_type = 0, compression_type = 0, filter_type = 0;
+  if (!png_get_IHDR(structs.pStruct, structs.pInfo, &state->width, &state->height, &bit_depth, &color_type,
+                    &interlace_type, &compression_type, &filter_type)) {
     Log.error("libpng unable to read IHDR");
+    return std::nullopt;
+  }
+  if (state->width == 0 || state->height == 0 || state->width > kMaxPngDim || state->height > kMaxPngDim) {
+    Log.error("libpng rejected out-of-bounds PNG dimensions {}x{}", state->width, state->height);
     return std::nullopt;
   }
 
@@ -76,34 +89,63 @@ std::optional<ConvertedTexture> parse_png_bytes(ArrayRef<uint8_t> bytes) noexcep
   png_set_strip_16(structs.pStruct);
 
   png_read_update_info(structs.pStruct, structs.pInfo);
-  rowBytes = png_get_rowbytes(structs.pStruct, structs.pInfo);
-  rowPointers.resize(height);
-
-  imageData.append_zeroes(rowBytes * height);
-
-  for (i = 0; i < height; i++) {
-    rowPointers[i] = imageData.data() + i * rowBytes;
+  const size_t rowBytes = png_get_rowbytes(structs.pStruct, structs.pInfo);
+  const uint64_t expectedRowBytes = static_cast<uint64_t>(state->width) * 4ull;
+  if (rowBytes != expectedRowBytes) {
+    Log.error("libpng unexpected row stride {} for width {}", rowBytes, state->width);
+    return std::nullopt;
+  }
+  const uint64_t totalBytes = static_cast<uint64_t>(rowBytes) * static_cast<uint64_t>(state->height);
+  if (totalBytes == 0 || totalBytes > kMaxPngDecodedBytes || totalBytes > SIZE_MAX) {
+    Log.error("libpng decoded image exceeds safety budget ({} bytes)", totalBytes);
+    return std::nullopt;
   }
 
-  png_read_image(structs.pStruct, rowPointers.data());
+  state->rowPointers.resize(state->height);
+  state->imageData = ByteBuffer{static_cast<size_t>(totalBytes)};
+  if (state->imageData.data() == nullptr) {
+    Log.error("libpng failed to allocate {} bytes", totalBytes);
+    return std::nullopt;
+  }
+
+  for (uint32_t row = 0; row < state->height; ++row) {
+    state->rowPointers[row] = state->imageData.data() + static_cast<size_t>(row) * rowBytes;
+  }
+
+  png_read_image(structs.pStruct, state->rowPointers.data());
   png_read_end(structs.pStruct, nullptr);
 
   return ConvertedTexture{
     .format = wgpu::TextureFormat::RGBA8Unorm,
-    .width = width,
-    .height = height,
+    .width = state->width,
+    .height = state->height,
     .mips = 1,
-    .data = std::move(imageData)
+    .data = std::move(state->imageData)
   };
 }
 
 std::optional<ConvertedTexture>
 load_png_file(const std::filesystem::path& path) noexcept {
-  const auto bytes = io::read_file(path);
-  if (!bytes.has_value()) {
+  constexpr size_t kMaxPngFileBytes = 128u * 1024u * 1024u;
+  auto file = io::open_file(path, "rb");
+  if (!file) {
     Log.error("failed to open file: {}", io::fs_path_to_string(path));
     return std::nullopt;
   }
-  return parse_png_bytes(*bytes);
+  const Sint64 end = SDL_GetIOSize(file.get());
+  if (end <= 0 || static_cast<uint64_t>(end) > kMaxPngFileBytes) {
+    Log.error("refusing oversized or empty png file: {}", io::fs_path_to_string(path));
+    return std::nullopt;
+  }
+  const size_t fileSize = static_cast<size_t>(end);
+  ByteBuffer bytes{fileSize};
+  if (bytes.data() == nullptr || bytes.size() != fileSize) {
+    return std::nullopt;
+  }
+  if (!io::read_at(file.get(), 0, bytes.data(), fileSize)) {
+    Log.error("failed to read file: {}", io::fs_path_to_string(path));
+    return std::nullopt;
+  }
+  return parse_png_bytes(bytes);
 }
 }

@@ -42,7 +42,12 @@ namespace aurora::texture {
 namespace {
 constexpr Module Log{"aurora::texture"};
 
-constexpr uint64_t kReplacementCacheBudgetBytes = 4294967296; // 4GB
+#if defined(__ANDROID__)
+constexpr uint64_t kReplacementCacheBudgetBytes = 512ull * 1024ull * 1024ull;
+#else
+constexpr uint64_t kReplacementCacheBudgetBytes = 4294967296ull;
+#endif
+constexpr size_t kMaxIndexedReplacements = 65536u;
 constexpr uint64_t kReplacementWildcardTextureHash = kWildcardTextureHash;
 constexpr uint64_t kReplacementWildcardTlutHash = kWildcardTlutHash;
 
@@ -458,12 +463,15 @@ bool remove_mipmaps(gfx::ConvertedTexture& texture) noexcept {
   }
 
   const uint64_t size = gfx::calc_texture_size(texture.format, texture.width, texture.height, 1);
-  if (size == 0 || size > texture.data.size()) {
+  if (size == 0 || size > SIZE_MAX || size > texture.data.size() || texture.data.data() == nullptr) {
     return false;
   }
 
-  ByteBuffer data{size};
-  std::memcpy(data.data(), texture.data.data(), size);
+  ByteBuffer data{static_cast<size_t>(size)};
+  if (data.data() == nullptr || data.size() != static_cast<size_t>(size)) {
+    return false;
+  }
+  std::memcpy(data.data(), texture.data.data(), static_cast<size_t>(size));
   texture.mips = 1;
   texture.data = std::move(data);
   return true;
@@ -648,7 +656,11 @@ std::optional<gfx::ConvertedTexture> load_encoded_replacement(Source&& src) noex
   }
 
   std::vector<gfx::ConvertedTexture> more;
-  for (uint32_t mipLevel = 1;; ++mipLevel) {
+  uint32_t maxMips = 1u;
+  for (uint32_t w = base->width, h = base->height; w > 1u || h > 1u; w = std::max(w >> 1, 1u), h = std::max(h >> 1, 1u)) {
+    ++maxMips;
+  }
+  for (uint32_t mipLevel = 1; mipLevel < maxMips; ++mipLevel) {
     if (!src.open_mip(mipLevel)) {
       break;
     }
@@ -681,18 +693,23 @@ std::optional<gfx::ConvertedTexture> load_encoded_replacement(Source&& src) noex
 
   const uint32_t mips = 1u + static_cast<uint32_t>(more.size());
   const uint64_t n = gfx::calc_texture_size(base->format, base->width, base->height, mips);
-  if (n == 0) {
+  if (n == 0 || n > SIZE_MAX) {
     return std::nullopt;
   }
 
-  ByteBuffer blob{n};
+  ByteBuffer blob{static_cast<size_t>(n)};
   uint8_t* const dst = blob.data();
+  if (dst == nullptr || blob.size() != static_cast<size_t>(n)) {
+    return std::nullopt;
+  }
   uint64_t o = 0;
   const auto append = [&](const ByteBuffer& d) noexcept -> bool {
-    if (o + d.size() > n) {
+    if (d.size() > n - o || (d.size() > 0 && d.data() == nullptr)) {
       return false;
     }
-    std::memcpy(dst + o, d.data(), d.size());
+    if (d.size() > 0) {
+      std::memcpy(dst + o, d.data(), d.size());
+    }
     o += d.size();
     return true;
   };
@@ -1189,9 +1206,17 @@ find_replacement_for_key_locked(const ReplacementKey& key) noexcept {
 }
 
 bool dump_editable_texture_dds(const TextureSourceKey& key, const GXTexObj_& obj) noexcept {
-  const ArrayRef texData{static_cast<const uint8_t*>(obj.data), UINT32_MAX};
+  if (obj.data == nullptr || obj.width() == 0 || obj.height() == 0) {
+    return false;
+  }
   const uint32_t texWidth = obj.width();
   const uint32_t texHeight = obj.height();
+  const uint32_t texBytes = GXGetTexBufferSize(static_cast<u16>(texWidth), static_cast<u16>(texHeight),
+                                               obj.format(), false, 0);
+  if (texBytes == 0) {
+    return false;
+  }
+  const ArrayRef texData{static_cast<const uint8_t*>(obj.data), texBytes};
 
   gfx::ConvertedTexture pixels;
   if (gx::is_palette_format(obj.format())) {
@@ -1633,15 +1658,20 @@ ReplacementGroup load_replacement_directory(const std::filesystem::path& root, R
   std::error_code ec;
   for (std::filesystem::recursive_directory_iterator it(
            root,
-           std::filesystem::directory_options::skip_permission_denied |
-               std::filesystem::directory_options::follow_directory_symlink,
+           std::filesystem::directory_options::skip_permission_denied,
            ec);
        it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
     if (ec) {
       break;
     }
+    if (candidates.size() >= kMaxIndexedReplacements) {
+      Log.warn("texture_replacement: reached maximum index size ({})", kMaxIndexedReplacements);
+      break;
+    }
 
-    if (!it->is_regular_file()) {
+    std::error_code fileEc;
+    const bool isRegular = it->is_regular_file(fileEc);
+    if (fileEc || !isRegular) {
       continue;
     }
 

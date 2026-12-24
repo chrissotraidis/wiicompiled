@@ -5,9 +5,11 @@
 
 #include "clear.hpp"
 #include "pipeline_cache.hpp"
+#include "resource_cache.hpp"
 #include "readback/gpu.hpp"
 #include "tex_copy_conv.hpp"
 #include "tex_palette_conv.hpp"
+#include "../gx/frame_interpolation.hpp"
 #include "../gx/gx.hpp"
 #include "../gx/pipeline.hpp"
 #ifdef AURORA_ENABLE_RMLUI
@@ -19,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -34,6 +37,10 @@ using webgpu::g_queue;
 namespace {
 constexpr Module Log{"aurora::gfx"};
 WGPURenderPipeline g_currentPipeline = nullptr;
+BindGroupRef g_currentTextureBindGroup{};
+uint32_t g_currentDstAlpha = UINT32_MAX;
+uint32_t g_currentUniformOffset = UINT32_MAX;
+bool g_indexBufferU16Bound = false;
 
 void apply_viewport(const wgpu::RenderPassEncoder& pass, const Viewport& vp) {
   const float minDepth = gx::UseReversedZ ? 1.f - vp.zfar : vp.znear;
@@ -113,6 +120,10 @@ void execute_encoder_task(wgpu::CommandEncoder& cmd, FramePacket& frame, const E
 void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, RenderPass& passInfo) {
   ZoneScoped;
   g_currentPipeline = nullptr;
+  g_currentTextureBindGroup = {};
+  g_currentDstAlpha = UINT32_MAX;
+  g_currentUniformOffset = UINT32_MAX;
+  g_indexBufferU16Bound = false;
   const RequireReadyPipelinesScope requireReady{passInfo.requireReadyPipelines};
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> lastDebugGroupStack;
@@ -148,15 +159,19 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
     switch (cmd.type) {
     case CommandType::SetViewport: {
       const auto& vp = cmd.data.setViewport;
-      apply_viewport(pass, vp);
-      currentViewport = vp;
-      hasViewport = true;
+      if (!hasViewport || vp != currentViewport) {
+        apply_viewport(pass, vp);
+        currentViewport = vp;
+        hasViewport = true;
+      }
     } break;
     case CommandType::SetScissor: {
       const auto& sc = cmd.data.setScissor;
-      apply_scissor(pass, sc, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
-      currentScissor = sc;
-      hasScissor = true;
+      if (!hasScissor || sc != currentScissor) {
+        apply_scissor(pass, sc, passInfo.colorAttachments[SceneColorAttachmentIndex].size);
+        currentScissor = sc;
+        hasScissor = true;
+      }
     } break;
     case CommandType::Draw: {
       auto& draw = cmd.data.draw;
@@ -167,6 +182,10 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
     case CommandType::CustomDraw: {
       render_custom_draw(cmd.data.customDraw, pass, passInfo);
       g_currentPipeline = nullptr;
+      g_currentTextureBindGroup = {};
+      g_currentDstAlpha = UINT32_MAX;
+      g_currentUniformOffset = UINT32_MAX;
+      g_indexBufferU16Bound = false;
       pass.SetBindGroup(0, resources().staticBindGroup);
       pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
       if (hasViewport) {
@@ -241,21 +260,25 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     };
     depthStencilAttachmentPtr = &depthStencilAttachment;
   }
-  const auto label = passInfo.label.empty() ? fmt::format("Render pass {}", passIndex)
-                                            : fmt::format("{} {}", passInfo.label, passIndex);
+  char labelBuf[64];
+  if (passInfo.label.empty()) {
+    std::snprintf(labelBuf, sizeof(labelBuf), "Render pass %u", passIndex);
+  } else {
+    std::snprintf(labelBuf, sizeof(labelBuf), "%s %u", passInfo.label.c_str(), passIndex);
+  }
   const wgpu::RenderPassDescriptor renderPassDescriptor{
-      .label = label.c_str(),
+      .label = labelBuf,
       .colorAttachmentCount = passInfo.colorAttachmentCount,
       .colorAttachments = attachments.data(),
       .depthStencilAttachment = depthStencilAttachmentPtr,
-      .timestampWrites = webgpu::gpu_prof::pass_writes(label),
+      .timestampWrites = webgpu::gpu_prof::pass_writes(labelBuf),
   };
 
   auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
   render_pass(pass, frame, passInfo);
   pass.End();
 
-  if (passInfo.captureDepthSnapshot) {
+  if (passInfo.captureDepthSnapshot && gx::g_interpolationEncodeSlot < 0) {
     depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView,
         passInfo.colorAttachments[SceneColorAttachmentIndex].size, passInfo.msaaSamples);
   }
@@ -490,6 +513,14 @@ void bind_pipeline(const wgpu::RenderPipeline& pipeline, const wgpu::RenderPassE
   g_currentPipeline = pipeline.Get();
 }
 
+void bind_pipeline(WGPURenderPipeline pipeline, const wgpu::RenderPassEncoder& pass) {
+  if (pipeline == g_currentPipeline) {
+    return;
+  }
+  wgpuRenderPassEncoderSetPipeline(pass.Get(), pipeline);
+  g_currentPipeline = pipeline;
+}
+
 bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass) {
   CompiledPipeline pipeline;
   if (!get_pipeline(ref, pipeline)) {
@@ -498,5 +529,48 @@ bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass) {
   AURORA_ASSERT(!pipeline.prepass, "Prepass pipelines require individual binding");
   bind_pipeline(pipeline.main, pass);
   return true;
+}
+
+WGPUBindGroup find_bind_group_raw(BindGroupRef id);
+
+void bind_uniform_bind_group(uint32_t offset, const wgpu::RenderPassEncoder& pass) {
+  if (offset == g_currentUniformOffset) {
+    return;
+  }
+  const uint32_t dynamicOffset = offset;
+  pass.SetBindGroup(1, resources().uniformBindGroup, 1, &dynamicOffset);
+  g_currentUniformOffset = offset;
+}
+
+void bind_index_buffer_u16(const wgpu::RenderPassEncoder& pass) {
+  if (g_indexBufferU16Bound) {
+    return;
+  }
+  pass.SetIndexBuffer(resources().indexBuffer, wgpu::IndexFormat::Uint16, 0, wgpu::kWholeSize);
+  g_indexBufferU16Bound = true;
+}
+
+void bind_texture_bind_group(BindGroupRef ref, const wgpu::RenderPassEncoder& pass) {
+  if (!ref || ref == g_currentTextureBindGroup) {
+    return;
+  }
+  wgpuRenderPassEncoderSetBindGroup(pass.Get(), 2, find_bind_group_raw(ref), 0, nullptr);
+  g_currentTextureBindGroup = ref;
+}
+
+void set_dst_alpha_blend_constant(uint32_t dstAlpha, const wgpu::RenderPassEncoder& pass) {
+  if (dstAlpha == UINT32_MAX || dstAlpha == g_currentDstAlpha) {
+    return;
+  }
+  const wgpu::Color color{0.f, 0.f, 0.f, dstAlpha / 255.f};
+  pass.SetBlendConstant(&color);
+  g_currentDstAlpha = dstAlpha;
+}
+
+void invalidate_pass_draw_state() noexcept {
+  g_currentTextureBindGroup = {};
+  g_currentDstAlpha = UINT32_MAX;
+  g_currentUniformOffset = UINT32_MAX;
+  g_indexBufferU16Bound = false;
 }
 } // namespace aurora::gfx

@@ -239,11 +239,14 @@ std::optional<Command> Reader::next() {
     if (lo == nullptr) {
       return fail("no layout for DRAW_INDEXED vertex format");
     }
-    const u32 idxBytes = indexCount * sizeof(u16);
-    const u32 cmdSize = 10 + idxBytes + vtxCount * lo->stride;
-    if (start + cmdSize > mSize) {
+    const uint64_t idxBytes64 = static_cast<uint64_t>(indexCount) * sizeof(u16);
+    const uint64_t vtxBytes64 = static_cast<uint64_t>(vtxCount) * lo->stride;
+    const uint64_t cmdSize64 = 10ull + idxBytes64 + vtxBytes64;
+    if (cmdSize64 > mSize || static_cast<uint64_t>(start) > mSize - cmdSize64) {
       return fail("DRAW_INDEXED data overrun");
     }
+    const u32 idxBytes = static_cast<u32>(idxBytes64);
+    const u32 cmdSize = static_cast<u32>(cmdSize64);
     mPos = start + cmdSize;
     return Command{
         Command::Kind::DrawIndexed,

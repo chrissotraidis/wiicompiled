@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <ranges>
@@ -54,6 +55,9 @@ struct FrameRecorder {
   webgpu::TextureWithSampler offscreenDepth;
   Viewport cachedViewport;
   ClipRect cachedScissor;
+  RenderTargetLayout cachedTargetLayout{};
+  uint32_t cachedTargetLayoutPassIndex = UINT32_MAX;
+  bool cachedTargetLayoutValid = false;
   bool suppressRenderWorker = false;
   bool normalRequested = false;
 #ifdef AURORA_GFX_DEBUG_GROUPS
@@ -309,7 +313,7 @@ Range map(ByteBuffer& target, size_t length, size_t alignment) {
   }
   auto begin = target.size();
   if (length > 0) {
-    target.append_zeroes(length);
+    target.append_uninitialized(length);
   }
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }
@@ -433,6 +437,7 @@ OffscreenCacheEntry get_offscreen_textures(uint32_t width, uint32_t height) {
 }
 
 void enqueue_pass(FramePacket& frame, uint32_t passIndex);
+CommandList acquire_command_list(size_t minReserve);
 
 void resume_efb_pass_loading(const RenderPass& prevPass) {
   RenderPass newPass{
@@ -454,9 +459,10 @@ void resume_efb_pass_loading(const RenderPass& prevPass) {
     newPass.colorAttachments[i].loadOp = wgpu::LoadOp::Undefined;
     newPass.colorAttachments[i].clear = false;
   }
-  newPass.commands.reserve(2048);
+  newPass.commands = acquire_command_list(2048);
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
+  g_recorder.cachedTargetLayoutValid = false;
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
 }
@@ -475,6 +481,7 @@ void suspend_efb() {
   } else {
     enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
   }
+  g_recorder.cachedTargetLayoutValid = false;
   g_recorder.suspendedEfbViewport = g_recorder.cachedViewport;
   g_recorder.suspendedEfbScissor = g_recorder.cachedScissor;
 }
@@ -514,9 +521,11 @@ void start_offscreen(uint32_t width, uint32_t height) {
       .requireReadyPipelines = true,
   };
   set_single_color_target(newPass, g_recorder.offscreenColor.format, {width, height}, g_recorder.offscreenColor.view);
+  newPass.commands = acquire_command_list(128);
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
   g_recorder.inOffscreen = true;
+  g_recorder.cachedTargetLayoutValid = false;
 
   g_recorder.cachedViewport = {0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f};
   g_recorder.cachedScissor = {0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
@@ -535,6 +544,7 @@ void restore_efb() {
   } else {
     auto& pass = current_render_passes().emplace_back();
     pass.label = pass_label("EFB");
+    pass.commands = acquire_command_list(2048);
     set_efb_targets(pass);
     for (uint32_t i = 0; i < pass.colorAttachmentCount; ++i) {
       pass.colorAttachments[i].clear = false;
@@ -544,6 +554,7 @@ void restore_efb() {
   }
   ++g_recorder.currentRenderPass;
   set_efb_targets(current_render_passes()[g_recorder.currentRenderPass]);
+  g_recorder.cachedTargetLayoutValid = false;
 
   g_recorder.cachedViewport = g_recorder.suspendedEfbViewport;
   g_recorder.cachedScissor = g_recorder.suspendedEfbScissor;
@@ -551,17 +562,36 @@ void restore_efb() {
   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
 }
 
+static std::mutex g_commandListPoolMutex;
+static std::vector<CommandList> g_commandListPool;
+
+CommandList acquire_command_list(size_t minReserve) {
+  CommandList list;
+  {
+    std::lock_guard lock{g_commandListPoolMutex};
+    if (!g_commandListPool.empty()) {
+      list = std::move(g_commandListPool.back());
+      g_commandListPool.pop_back();
+    }
+  }
+  list.clear();
+  if (list.capacity() < minReserve) {
+    list.reserve(minReserve);
+  }
+  return list;
+}
+
 void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   if (opIndex >= frame.ops.size() || g_recorder.suppressRenderWorker) {
     return;
   }
-  auto op = frame.ops[opIndex];
-  render_worker::enqueue_encode_pass(frame.frameId, opIndex, [packet = &frame, op = std::move(op)] {
-    if (op.renderPass == nullptr && op.textureCopy == nullptr && op.encoderTask == nullptr &&
-        op.readbackTask == nullptr) {
+  const FrameOp* op = &frame.ops[opIndex];
+  render_worker::enqueue_encode_pass(frame.frameId, opIndex, [packet = &frame, op] {
+    if (op->renderPass == nullptr && op->textureCopy == nullptr && op->encoderTask == nullptr &&
+        op->readbackTask == nullptr) {
       return;
     }
-    encode_op(packet->encoder, *packet, op);
+    encode_op(packet->encoder, *packet, *op);
   });
 }
 
@@ -574,6 +604,18 @@ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
 } // namespace
 
 namespace detail {
+
+void recycle_frame_command_lists(FramePacket& packet) {
+  std::lock_guard lock{g_commandListPoolMutex};
+  for (auto& pass : packet.renderPasses) {
+    if (!pass.commands.empty() || pass.commands.capacity() >= 128) {
+      pass.commands.clear();
+      if (g_commandListPool.size() < 32) {
+        g_commandListPool.emplace_back(std::move(pass.commands));
+      }
+    }
+  }
+}
 
 void begin_recording(FramePacket& packet, size_t frameSlot) {
   CHECK(!g_recorder.active(), "A recording session is already active");
@@ -590,10 +632,12 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   current_render_passes().emplace_back();
   auto& pass = current_render_passes()[0];
   pass.label = pass_label("EFB");
+  pass.commands = acquire_command_list(2048);
   set_efb_targets(pass);
   pass.colorAttachments[SceneColorAttachmentIndex].clearValue = gx::g_gxState.clearColor;
   pass.clearDepthValue = gx::clear_depth_value();
   g_recorder.currentRenderPass = 0;
+  g_recorder.cachedTargetLayoutValid = false;
   g_recorder.cachedViewport = gx::mapped_render_viewport();
   g_recorder.cachedScissor = gx::mapped_render_scissor();
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
@@ -628,6 +672,7 @@ RecordedFrame end_recording() {
   const RecordedFrame recorded{.packet = g_recorder.packet, .frameSlot = g_recorder.frameSlot};
   g_recorder.packet = nullptr;
   g_recorder.frameSlot = 0;
+  g_recorder.cachedTargetLayoutValid = false;
   g_offscreenCache.end_frame();
   TracyPlot("aurora: offscreenCacheBytes", static_cast<int64_t>(g_offscreenCache.cached_bytes()));
   TracyPlot("aurora: offscreenCacheEntries", static_cast<int64_t>(g_offscreenCache.cached_count()));
@@ -639,6 +684,8 @@ void shutdown_recording() {
     pool = {};
   }
   g_recorder.currentRenderPass = UINT32_MAX;
+  g_recorder.cachedTargetLayoutValid = false;
+  g_recorder.cachedTargetLayoutPassIndex = UINT32_MAX;
   g_offscreenCache.clear();
   g_recorder.offscreenColor = {};
   g_recorder.offscreenDepth = {};
@@ -648,6 +695,10 @@ void shutdown_recording() {
   g_recorder.frameSlot = 0;
   g_recorder.suppressRenderWorker = false;
   g_recorder.normalRequested = false;
+  {
+    std::lock_guard lock{g_commandListPoolMutex};
+    g_commandListPool.clear();
+  }
 }
 
 namespace testing {
@@ -736,6 +787,7 @@ void queue_texture_copy(wgpu::TexelCopyTextureInfo src, wgpu::TexelCopyTextureIn
   if (g_recorder.currentRenderPass != UINT32_MAX) {
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;
+    g_recorder.cachedTargetLayoutValid = false;
   }
 
   const auto copyIndex = static_cast<uint32_t>(frame.textureCopies.size());
@@ -782,9 +834,10 @@ void begin_color_pass(const ColorPassDescriptor& desc) {
   color.loadOp = desc.colorLoadOp;
   color.storeOp = desc.colorStoreOp;
   color.clear = desc.colorLoadOp == wgpu::LoadOp::Clear;
-  pass.commands.reserve(128);
+  pass.commands = acquire_command_list(128);
   frame.renderPasses.emplace_back(std::move(pass));
   g_recorder.currentRenderPass = static_cast<uint32_t>(frame.renderPasses.size() - 1);
+  g_recorder.cachedTargetLayoutValid = false;
 
   g_recorder.cachedViewport = {
       0.f, 0.f, static_cast<float>(desc.targetSize.width), static_cast<float>(desc.targetSize.height), 0.f, 1.f};
@@ -801,6 +854,7 @@ void end_color_pass() {
   }
   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
   g_recorder.currentRenderPass = UINT32_MAX;
+  g_recorder.cachedTargetLayoutValid = false;
 }
 
 template <>
@@ -919,9 +973,10 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
     sceneColor.clear = true;
     sceneColor.clearValue = clearColorValue;
   }
-  newPass.commands.reserve(2048);
+  newPass.commands = acquire_command_list(2048);
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
+  g_recorder.cachedTargetLayoutValid = false;
 
   const bool drawClearColor = clearColor && !fullColorClear;
   const bool drawClearAlpha = clearAlpha && !fullColorClear;
@@ -971,7 +1026,13 @@ bool has_normal_attachment() noexcept {
 
 RenderTargetLayout get_render_target_layout() noexcept {
   CHECK(g_recorder.currentRenderPass != UINT32_MAX, "get_render_target_layout called outside of a frame");
-  return current_render_passes()[g_recorder.currentRenderPass].target_layout();
+  if (!g_recorder.cachedTargetLayoutValid ||
+      g_recorder.cachedTargetLayoutPassIndex != g_recorder.currentRenderPass) {
+    g_recorder.cachedTargetLayout = current_render_passes()[g_recorder.currentRenderPass].target_layout();
+    g_recorder.cachedTargetLayoutPassIndex = g_recorder.currentRenderPass;
+    g_recorder.cachedTargetLayoutValid = true;
+  }
+  return g_recorder.cachedTargetLayout;
 }
 
 bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) {
@@ -1251,6 +1312,7 @@ void finish() {
     frame.renderPasses[g_recorder.currentRenderPass].captureDepthSnapshot = true;
     enqueue_pass(frame, g_recorder.currentRenderPass);
     g_recorder.currentRenderPass = UINT32_MAX;
+    g_recorder.cachedTargetLayoutValid = false;
   }
 }
 
