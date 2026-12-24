@@ -513,12 +513,11 @@ int32_t HandleIpTopIoctlv(uint32_t cmd, const std::vector<IoVector>& in, const s
         const bool patchedWrite = nasAction == NasSslWriteAction::Ready;
         const uint8_t* sendData = patchedWrite ? patched.data() : data;
         const uint32_t sendSize = patchedWrite ? static_cast<uint32_t>(patched.size()) : in[0].size;
-        int sendFlags = static_cast<int>(flags);
 #ifdef MSG_NOSIGNAL
-        sendFlags |= MSG_NOSIGNAL;
+        flags |= static_cast<uint32_t>(MSG_NOSIGNAL);
 #endif
         const int ret = sendto(s->native, reinterpret_cast<const char*>(sendData), static_cast<int>(sendSize),
-                               sendFlags, destPtr, destLen);
+                               static_cast<int>(flags), destPtr, destLen);
         const int hostError = ret < 0 ? NativeLastError() : 0;
         TraceWfcTcp("send", fd, s, reinterpret_cast<const char*>(sendData), ret, hostError);
         if (s->type == SOCK_DGRAM && LocalWfcTraceEnabled()) {
