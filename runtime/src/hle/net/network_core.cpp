@@ -1,5 +1,9 @@
 #include "network_internal.h"
 
+#ifndef _WIN32
+#include <csignal>
+#endif
+
 #include "console_identity.h"
 #include "hle/net/network.h"
 #include "kartpad/network/local_wfc_test_route.h"
@@ -186,6 +190,13 @@ bool EnsureSocketRuntime() {
     }();
     return initialized;
 #else
+    // A remote WFC server resetting a TCP socket mid-send (e.g., GPCM/MS19 during server
+    // instability) must return EPIPE rather than terminating the app with SIGPIPE.
+    static const bool sigpipeIgnored = [] {
+        std::signal(SIGPIPE, SIG_IGN);
+        return true;
+    }();
+    (void)sigpipeIgnored;
     return true;
 #endif
 }
@@ -429,7 +440,11 @@ void SetNonBlocking(NativeSocket socket, bool enabled) {
 
 
 
-static void ConfigureUdpSocket(NativeSocket socket, int type) {
+static void ConfigureNativeSocket(NativeSocket socket, int type) {
+#ifdef SO_NOSIGPIPE
+    const int noSigPipe = 1;
+    (void)setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
+#endif
 #ifdef _WIN32
     if (type != SOCK_DGRAM) {
         return;
@@ -454,7 +469,7 @@ int32_t ReconnectWiiSocket(WiiSocket& socket, uint16_t port) {
     if (native == kInvalidSocket) {
         return SocketResult(-1, false);
     }
-    ConfigureUdpSocket(native, socket.type);
+    ConfigureNativeSocket(native, socket.type);
 
     SetNonBlocking(native, true);
     sockaddr_in addr = socket.peerAddr;
@@ -589,7 +604,7 @@ int32_t AddWiiSocket(NativeSocket native, int af, int type, int protocol) {
     }
     for (int i = 0; i < kWiiSocketMax; ++i) {
         if (g_sockets[i].native == kInvalidSocket) {
-            ConfigureUdpSocket(native, type);
+            ConfigureNativeSocket(native, type);
             if (type == SOCK_DGRAM) {
                 // Dolphin: WiiSockMan::AddSocket - "Wii UDP sockets can use
                 // broadcast address by default" (IOS/Network/Socket.cpp:905-916).
