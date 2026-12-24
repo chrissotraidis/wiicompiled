@@ -1004,6 +1004,10 @@ bool ReadSample(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
     return true;
 }
 
+#if defined(__APPLE__) && TARGET_OS_IOS
+std::array<uint32_t, 4> g_iosUnifiedCarryButtons{};
+#endif
+
 } // namespace
 
 // KPADRead: fills KPADStatus[0] for `chan` from the Bluetooth remote, returns the entry count.
@@ -1019,7 +1023,7 @@ extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t co
     }
     if (WiiRemoteInput::IsRemoteChannel(chan)) {
         WiiRemoteInput::KpadSample sample;
-        const bool have = WiiRemoteInput::ReadKpadSample(chan, sample);
+        const bool have = ReadSample(chan, sample);
         try {
             return WriteStatus(chan, statusPtr, have ? &sample : nullptr);
         } catch (const Memory::AccessViolation&) { return 0; }
@@ -1031,6 +1035,11 @@ extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t co
     const bool mobileConnected =
         KartPadMobileReadClassicInputForPlayer(chan, &mobileInput) &&
         mobileInput.connected;
+    if (mobileConnected) {
+        g_iosUnifiedCarryButtons[chan] |= mobileInput.buttons;
+    } else {
+        g_iosUnifiedCarryButtons[chan] = 0;
+    }
 #else
     const bool mobileConnected = false;
 #endif
@@ -1114,7 +1123,7 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
     }
     if (WiiRemoteInput::IsRemoteChannel(chan)) {
         WiiRemoteInput::KpadSample sample;
-        const bool have = WiiRemoteInput::ReadKpadSample(chan, sample);
+        const bool have = ReadSample(chan, sample);
         try {
             for (uint32_t i = 0; i < std::min(count, 16u); ++i)
                 WriteUnifiedStatus(statusPtr + i * kUnifiedSize, have ? &sample : nullptr);
@@ -1135,6 +1144,11 @@ extern "C" int32_t KPAD__GetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t status
     const bool mobileConnected =
         KartPadMobileReadClassicInputForPlayer(chan, &mobileInput) &&
         mobileInput.connected;
+    const uint32_t carriedButtons = g_iosUnifiedCarryButtons[chan];
+    g_iosUnifiedCarryButtons[chan] = 0;
+    if (mobileConnected) {
+        mobileInput.buttons |= carriedButtons;
+    }
 #else
     const bool mobileConnected = false;
 #endif

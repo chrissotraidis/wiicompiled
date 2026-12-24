@@ -221,10 +221,12 @@ bool SDLCALL lifecycle_event_watch(void*, SDL_Event* event) {
     break;
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_APPLE)
   case SDL_EVENT_WINDOW_MINIMIZED:
-    g_backgrounded.store(true, std::memory_order_relaxed);
+  case SDL_EVENT_WILL_ENTER_BACKGROUND:
+    g_backgrounded.store(true, std::memory_order_release);
     break;
   case SDL_EVENT_WINDOW_RESTORED:
-    g_backgrounded.store(false, std::memory_order_relaxed);
+  case SDL_EVENT_DID_ENTER_FOREGROUND:
+    g_backgrounded.store(false, std::memory_order_release);
     break;
 #endif
   default:

@@ -1676,6 +1676,9 @@ extern "C" __attribute__((weak)) void KartPadMobileRuntimeStopped();
 #endif
 
 int main(int argc, char** argv) {
+#if !defined(_WIN32)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     const int code = RuntimeMain(argc, argv);
 #if defined(__APPLE__) && TARGET_OS_IOS
     // SDL keeps an iOS app running after main returns, so a fatal error left
