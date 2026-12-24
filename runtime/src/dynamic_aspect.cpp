@@ -144,7 +144,8 @@ void ApplyEggScreenRecords(uint32_t surfaceWidth, uint32_t surfaceHeight, bool w
     const uint32_t systemManager = Memory::Read32(kSystemManagerInstance);
     const uint32_t desiredWide = widescreen ? 1u : 0u;
     bool tvModeChanged = false;
-    if (systemManager != 0 &&
+    if (systemManager != 0 && (systemManager & 3u) == 0 &&
+        systemManager <= UINT32_MAX - kSystemManagerIsWideOffset &&
         Memory::Contains(systemManager + kSystemManagerIsWideOffset, 4u)) {
         if (Memory::Read32(systemManager + kSystemManagerIsWideOffset) != desiredWide) {
             Memory::Write32(systemManager + kSystemManagerIsWideOffset, desiredWide);
@@ -157,15 +158,18 @@ void ApplyEggScreenRecords(uint32_t surfaceWidth, uint32_t surfaceHeight, bool w
         widescreenState == g_lastEggWidescreen) {
         return;
     }
-    g_lastEggWidth43 = width43;
-    g_lastEggWidth169 = width169;
-    g_lastEggWidescreen = widescreenState;
     CpuContext callbackCpu = GetPersistentCpuContext();
     if (systemManager != 0 && Memory::Read32(kMkwGfxDrawList) != 0) {
+        g_lastEggWidth43 = width43;
+        g_lastEggWidth169 = width169;
+        g_lastEggWidescreen = widescreenState;
         InvokeIndirectCpu(kMkwUpdateAllScreens, &callbackCpu);
         return;
     }
     if (Memory::Read32(kEggActiveScreenPtr) != 0) {
+        g_lastEggWidth43 = width43;
+        g_lastEggWidth169 = width169;
+        g_lastEggWidescreen = widescreenState;
         InvokeIndirectCpu(kEggScreenAspectHandler, &callbackCpu);
     }
 }

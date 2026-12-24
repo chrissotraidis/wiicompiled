@@ -221,7 +221,14 @@ static DeferredDnsCompletion ResolveDeferredDns(DeferredDnsWork work) {
                 return completion;
             }
 #endif
-            hints.ai_flags = completion.work.hintFlags;
+            int hostFlags = 0;
+            if ((completion.work.hintFlags & 0x01) != 0) hostFlags |= AI_PASSIVE;
+            if ((completion.work.hintFlags & 0x02) != 0) hostFlags |= AI_CANONNAME;
+            if ((completion.work.hintFlags & 0x04) != 0) hostFlags |= AI_NUMERICHOST;
+#ifdef AI_NUMERICSERV
+            if ((completion.work.hintFlags & 0x08) != 0) hostFlags |= AI_NUMERICSERV;
+#endif
+            hints.ai_flags = hostFlags;
             hints.ai_family = completion.work.hintFamily == AF_UNSPEC
                 ? AF_INET
                 : completion.work.hintFamily;

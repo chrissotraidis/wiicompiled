@@ -1565,10 +1565,10 @@ void ReleaseControllers() noexcept {
 }
 
 void Draw() noexcept {
-    RefreshHostSettings();
-    // Wait for the frame worker's DONE phase: it has replayed the previous frame's ImGui draw lists
-    // and started the next ImGui frame, so all overlay callers can now safely issue ImGui commands.
+    // Wait for the frame worker's DONE phase before RefreshHostSettings() so live
+    // aspect/viewport updates and ImGui commands never race the async frame worker.
     aurora_wait_for_frame_worker();
+    RefreshHostSettings();
     // Also drive the Wii Remote rescan from here: PADRead runs it too, but this
     // runs once per presented frame whatever the game is doing (e.g. sitting in
     // its "communications interrupted" prompt without polling pads). Same guest
