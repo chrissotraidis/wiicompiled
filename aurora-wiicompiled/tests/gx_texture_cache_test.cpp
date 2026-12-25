@@ -399,6 +399,19 @@ TEST_F(GxTextureCacheTest, CopyCacheSweepExpiresVariantsButPreservesCurrentConte
   EXPECT_EQ(copy_texture(&destinations[1], 4).handle, current.lock());
 }
 
+TEST_F(GxTextureCacheTest, CurrentCopyOutlivesObjectCacheIdleLimit) {
+  // Drawn once and sampled much later, as Mii faces are. Guest memory never held these pixels.
+  std::array<uint8_t, 1> destination{};
+  const std::weak_ptr<gfx::TextureRef> face = copy_texture(destination.data(), 4).handle;
+  for (uint64_t i = 0; i < texture::ObjectCacheIdleFrames * 2; ++i) {
+    texture::end_frame();
+  }
+  ASSERT_FALSE(face.expired());
+  const auto it = g_gxState.copyTextures.find(destination.data());
+  ASSERT_NE(it, g_gxState.copyTextures.end());
+  EXPECT_EQ(it->second.handle, face.lock());
+}
+
 TEST_F(GxTextureCacheTest, CopyCacheCanDisableReuseWithoutDiscardingCurrentCopies) {
   texture::set_copy_cache_budget_for_testing(0);
   uint8_t destination{};
@@ -507,7 +520,8 @@ TEST_F(GxTextureCacheTest, ObjectAgingKeepsContentEntry) {
   std::array<uint8_t, 16> pixels{};
   const auto obj = make_texture(pixels.data(), 1);
   const auto first = texture::resolve_static_texture(obj);
-  for (uint64_t i = 0; i <= texture::ObjectCacheIdleFrames; ++i) {
+  // Idle objects are swept every 16 frames.
+  for (uint64_t i = 0; i <= texture::ObjectCacheIdleFrames + 16; ++i) {
     texture::end_frame();
   }
 

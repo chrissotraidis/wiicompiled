@@ -1,5 +1,6 @@
 #include "gx/texture.hpp"
 
+#include "gfx/presentation.hpp"
 #include "gfx/tex_palette_conv.hpp"
 #include "gfx/tex_copy_conv.hpp"
 #include "gfx/texture_convert.hpp"
@@ -71,6 +72,10 @@ void set_source_replacement(aurora::texture::TextureSourceKey key, gfx::TextureH
 }
 } // namespace testing
 } // namespace aurora::gx
+
+namespace aurora::gfx::presentation {
+uint64_t guest_write_generation(const void* hostPtr, size_t size) noexcept { return AURORA_GUEST_WRITE_UNTRACKED; }
+} // namespace aurora::gfx::presentation
 
 namespace aurora::gfx {
 uint64_t calc_texture_size(wgpu::TextureFormat format, uint32_t width, uint32_t height, uint32_t mips) noexcept {

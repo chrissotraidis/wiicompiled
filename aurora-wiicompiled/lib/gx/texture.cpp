@@ -514,14 +514,10 @@ void touch_bound_texture(const GXTexObj_& obj) {
     }
   }
 
-  auto copyIt = g_gxState.copyTextures.find(obj.data);
-  if (copyIt != g_gxState.copyTextures.end()) {
-    copyIt->second.lastUsedFrame = s_frameCount;
-  }
-
   if (!is_palette_format(obj.format()) || obj.tlut >= g_gxState.loadedTluts.size()) {
     return;
   }
+  const auto copyIt = g_gxState.copyTextures.find(obj.data);
   if (copyIt == g_gxState.copyTextures.end()) {
     return;
   }
@@ -566,24 +562,8 @@ void sweep_object_caches() {
       ++cacheIt;
     }
   }
-
-  for (auto it = g_gxState.copyTextures.begin(); it != g_gxState.copyTextures.end();) {
-    if (expired(it->second.lastUsedFrame)) {
-      bool stillBound = false;
-      for (const auto& tex : g_gxState.textures) {
-        if (tex && tex.ref == it->second.handle) {
-          stillBound = true;
-          break;
-        }
-      }
-      if (!stillBound) {
-        s_copyCache.unpin(it->second.key);
-        g_gxState.copyTextures.erase(it++);
-        continue;
-      }
-    }
-    ++it;
-  }
+  // Current EFB copies are never expired here. Games draw some of them once (Mii faces) and sample
+  // them much later, and guest memory never held those pixels, so an expired copy cannot be rebuilt.
 }
 
 bool use_replacement(std::optional<gfx::texture_replacement::ReplacementResult> replacement, gfx::TextureHandle& handle,
@@ -626,7 +606,6 @@ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key)
     ++copy->consecutiveFrames;
   }
   copy->producedFrame = s_frameCount;
-  copy->lastUsedFrame = s_frameCount;
   ++copy->revision;
   current = *copy;
   update_cache_stats();
@@ -984,11 +963,8 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     }
 
     gfx::TextureHandle handle;
-    auto copyIt = g_gxState.copyTextures.find(obj.data);
-    GXState::CopyTextureRef* copyRef = copyIt != g_gxState.copyTextures.end() ? &copyIt->second : nullptr;
-    if (copyRef != nullptr) {
-      copyRef->lastUsedFrame = s_frameCount;
-    }
+    const auto copyIt = g_gxState.copyTextures.find(obj.data);
+    const GXState::CopyTextureRef* copyRef = copyIt != g_gxState.copyTextures.end() ? &copyIt->second : nullptr;
     if (is_palette_format(obj.format())) {
       const auto tlutIdx = static_cast<size_t>(obj.tlut);
       if (tlutIdx < g_gxState.loadedTluts.size()) {
